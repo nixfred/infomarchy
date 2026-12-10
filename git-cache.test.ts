@@ -9,7 +9,7 @@ import {
   parseGitCache, parseGitWant, parseMountInfo, planGitRefresh, pruneGitCache, runPool, sanitizeGitEntry,
   type GitCache, type GitEntry,
 } from "./git-cache";
-import { gitLimiters, gitLimiterFor, refreshGitRepo, runGitRefresh } from "./collector.ts";
+import { MAX_CI_REPOS_PER_TICK, MAX_GIT_CWDS_PER_TICK, claimWorkerLock, collectSessionCwds, gitLimiters, gitLimiterFor, refreshGitRepo, runGitRefresh, writePrivateStateFile } from "./collector.ts";
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const entryAt = (over: Partial<GitEntry> = {}): GitEntry => ({ ...emptyGitEntry(), root: "/r", gitdir: "/r/.git", commondir: "/r/.git", headRef: "refs/heads/main", stamp: "1|2|3|-", fetchedAt: 1_000_000, ...over });
@@ -272,6 +272,23 @@ describe("which repositories get refreshed", () => {
     const repos = { "/a": entryAt({ fetchedAt: t0 - 10_000, stamp: "s" }), "/b": entryAt({ fetchedAt: t0 - 20_000, stamp: "s", net: true }) };
     expect(planGitRefresh(["/a", "/b"], cache(repos), t0, () => "s")).toEqual([]);
   });
+
+  test("more than 24 unique session cwds prioritize newest sessions up to 64 while CI stays capped at 24", () => {
+    expect(MAX_GIT_CWDS_PER_TICK).toBe(64);
+    expect(MAX_CI_REPOS_PER_TICK).toBe(24);
+    // Oldest sessions arrive first (lowest PIDs); newest sessions are last.
+    const sessions = Array.from({ length: 80 }, (_, i) => ({ _cwd: `/repos/p${i}`, startedAt: 1_000_000 + i * 1000 }));
+    // Duplicate cwd with an even newer session must move to the front without duplicating.
+    sessions.push({ _cwd: "/repos/p5", startedAt: 2_000_000 });
+    const cwds = collectSessionCwds(sessions);
+    expect(cwds).toHaveLength(64);
+    expect(cwds[0]).toBe("/repos/p5");
+    expect(cwds[1]).toBe("/repos/p79");
+    expect(cwds[24]).toBe("/repos/p56");
+    expect(cwds[63]).toBe("/repos/p17");
+    expect(cwds).not.toContain("/repos/p0");
+    expect(cwds).not.toContain("/repos/p16");
+  });
 });
 
 describe("the cache file is read like untrusted input", () => {
@@ -337,6 +354,48 @@ describe("the refresh worker's lock", () => {
     expect(gitWorkerAlive({ pid: 0, at: t0 - 1000 }, t0, no)).toBe(true);
     expect(gitWorkerAlive({ pid: 0, at: t0 - GIT_CLAIM_GRACE_MS }, t0, yes)).toBe(false);
     expect(gitWorkerAlive({ pid: 0, at: 0 }, t0, yes)).toBe(false);
+    // Missing or non-numeric pid must never coerce to 0 and look like a live claim.
+    expect(gitWorkerAlive({ pid: null, at: t0 - 500 }, t0, no)).toBe(false);
+    expect(gitWorkerAlive({ pid: "", at: t0 - 500 }, t0, no)).toBe(false);
+    expect(gitWorkerAlive({ at: t0 - 500 }, t0, no)).toBe(false);
+  });
+
+  test("atomic lock claim via linkSync blocks overlapping polls and never unlinks a newer claim", () => {
+    const dir = mkdtempSync(join(tmpdir(), "infomarchy-lock-"));
+    try {
+      const lockPath = join(dir, "git-refresh.lock");
+      let clockNow = 10_000_000;
+      const alive = (lock: any, stamp: number) => gitWorkerAlive(lock, stamp, () => true);
+
+      // First poll claims atomically; payload is immediately populated and valid.
+      const first = claimWorkerLock(dir, "git-refresh.lock", alive, () => clockNow);
+      expect(first.claimed).toBe(true);
+      expect(JSON.parse(readFileSync(lockPath, "utf8"))).toEqual({ pid: 0, at: clockNow });
+
+      // Overlapping second poll arriving 2s later sees the live claim (using live clock, not stale startup time).
+      clockNow += 2_000;
+      const second = claimWorkerLock(dir, "git-refresh.lock", alive, () => clockNow);
+      expect(second.claimed).toBe(false);
+
+      // Simulate first worker atomically writing its live PID (new inode via writePrivateStateFile) at t+3s;
+      // a poll whose startup was at t=0 but checks with live clockNow (t+4s) sees the fresh lock as alive.
+      clockNow += 1_000;
+      expect(writePrivateStateFile(dir, "git-refresh.lock", JSON.stringify({ pid: process.pid, at: clockNow }))).toBe(true);
+      clockNow += 1_000;
+      const third = claimWorkerLock(dir, "git-refresh.lock", alive, () => clockNow);
+      expect(third.claimed).toBe(false);
+      // Releasing the original claim handle must NOT unlink the newer lock inode.
+      first.release();
+      expect(existsSync(lockPath)).toBe(true);
+
+      // Once expired/dead, a new claim cleanly replaces the stale lock.
+      clockNow += GIT_WORKER_MAX_MS + 10_000;
+      const fourth = claimWorkerLock(dir, "git-refresh.lock", alive, () => clockNow);
+      expect(fourth.claimed).toBe(true);
+      expect(JSON.parse(readFileSync(lockPath, "utf8"))).toEqual({ pid: 0, at: clockNow });
+      fourth.release();
+      expect(existsSync(lockPath)).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   test("what a poll hands the worker is bounded absolute directories", () => {

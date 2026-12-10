@@ -46,6 +46,9 @@ export type HermesUsageStore = { checkedAt: number; results: HermesUsageHostResu
 
 export const HERMES_USAGE_REFRESH_MS = 60_000;
 export const HERMES_USAGE_SSH_TIMEOUT_MS = 5_000;
+// Preserve a host's last good reading across transient SSH failures up to
+// this ceiling so one dropped probe never blanks the Hermes USAGE card.
+export const HERMES_USAGE_STALE_MAX_MS = 15 * 60_000;
 const MAX_ROWS_PER_HOST = 2000;
 const MAX_HOSTS = 8;
 const USAGE_STORE_MAX_BYTES = 1_048_576;
@@ -66,7 +69,7 @@ const HERMES_USAGE_QUERY =
 // output, never matched against anything remote-supplied.
 const OUTPUT_DELIMITER = "___INFOMARCHY_HERMES_USAGE___";
 
-function sshArgs(host: string): string[] {
+export function sshArgs(host: string): string[] {
   return [
     "ssh",
     "-o", "BatchMode=yes",
@@ -78,7 +81,9 @@ function sshArgs(host: string): string[] {
     // a remote HERMES_HOME override without a second round trip, so this
     // only covers the default install location, same limitation ps-based
     // detection in fleet-remote.ts already accepts for argv precision.
-    `test -f "$HOME/.hermes/state.db" && sqlite3 -json -readonly "$HOME/.hermes/state.db" '${HERMES_USAGE_QUERY}'; ` +
+    // sqlite3 -json prints 0 bytes for an empty result set; emit [] on exit 0
+    // so an empty ledger stays distinguishable from a missing DB or failed probe.
+    `test -f "$HOME/.hermes/state.db" && out=$(sqlite3 -json -readonly "$HOME/.hermes/state.db" '${HERMES_USAGE_QUERY}') && printf '%s\\n' "\${out:-[]}"; ` +
       `echo '${OUTPUT_DELIMITER}'; ` +
       `cat "$HOME/.hermes/workspace/openrouter_key_usage.json" 2>/dev/null | head -c ${MAX_KEY_USAGE_BYTES}`,
   ];
@@ -90,8 +95,8 @@ function finite(value: unknown): number {
 }
 
 // null means "could not read the ledger" (unreachable host, no sqlite3, no
-// db); [] means "read it, zero rows" — sqlite3 -json prints [] for an empty
-// result set, so this distinction is real, not guessed.
+// db); [] means "read it, zero rows" — sshArgs falls back to [] when sqlite3
+// exits 0 with empty stdout, so this distinction is real, not guessed.
 export function parseHermesUsageRows(output: string): HermesUsageRow[] | null {
   const text = output.trim();
   if (!text) return null;
@@ -170,7 +175,22 @@ export function hermesUsageRefreshDue(store: HermesUsageStore, now: number): boo
 export async function refreshHermesUsage(store: HermesUsageStore, now: number, hosts: FleetHostConfig[], runner: UsageRunner): Promise<HermesUsageStore> {
   const capped = hosts.slice(0, MAX_HOSTS);
   if (!capped.length) return { checkedAt: now, results: [] };
-  const results = await Promise.all(capped.map(h => fetchHost(h.host, runner, now)));
+  const priorByHost = new Map(store.results.map(r => [r.host, r]));
+  const results = await Promise.all(capped.map(async h => {
+    const fresh = await fetchHost(h.host, runner, now);
+    const prior = priorByHost.get(h.host);
+    const priorFresh = !!prior && prior.checkedAt > 0 && now >= prior.checkedAt && now - prior.checkedAt < HERMES_USAGE_STALE_MAX_MS;
+    if (!fresh.ok && priorFresh && (prior.ok || prior.keyUsage !== null)) {
+      return {
+        host: fresh.host,
+        ok: prior.ok,
+        rows: prior.rows,
+        keyUsage: fresh.keyUsage ?? prior.keyUsage,
+        checkedAt: prior.checkedAt,
+      };
+    }
+    return fresh;
+  }));
   return { checkedAt: now, results };
 }
 

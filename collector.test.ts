@@ -9,8 +9,10 @@ import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSyn
 import { Database } from "bun:sqlite";
 import { tmpdir } from "os";
 import { join, relative } from "path";
-import { providerOf, titleLooksBusy, cmdIsTurnInhibitor, sessionIdFrom, sessionHostsFromEnvironment, tmuxSocketFromEnvironment, parseTmuxPanes, parseTmuxClients, tmuxPaneForAncestors, linkRecentToLive, inferSessionIdsFromRecent, attachSessionTopics, localSessionSummary, cleanGeneratedSummary, activityCellIndex, parseExternalIpTrace, externalIpCacheFresh, frameSnapshot, parseJsonBounded, readRegularFileLimited, safePrompt, sessionPresentation, writePrivateStateFile, decodeProjectDir, dropPartialFirstLine, readHistoryTail, readRegularFileHead, rolloutSessionId, rolloutCwd, topicCacheHit, topicRetryBlocked, pruneTopicCache, reapStateTempFiles, parseGpuLine, parseDfRows, plausibleTimestamp, normalizeUsage, normalizeUsageLimit, ollamaHostIsLocal, topicRefinementAllowed, terminate, rateForModel, estimateValue, valueSummary, alignDailyTokens, localDayKey, loadPricing, todayValueEstimate, herdrSocketFromEnvironment, herdrClientPids, herdrWindowFor, boomuxClientShellId, boomuxWindowFor, backgroundDaemonKind, parseClaudeAgents, sessionStaleness, opencodeUsageFromRows, STALE_AFTER_MS, decodeBase32, grokBotLine, grokBotRow, grokBotAttention, attachGrokBotRoster, grokSessionUsage, usageModelBreakdown, windowMatchesProvider, hermesSessionByPid, validNetDevice, observationalGitCommand, observationalGitEnv, piUserText, piSessionIdFromName, grokTurnFromUpdate, foldGrokTurnsChunk, emptyGrokFileEntry, newestGrokFiles, grokEntryFromPrev, grokUsageFilesForPrev, cursorProjectPath, cursorUserText, cursorTimestamp, cursorTranscriptBusy, cursorIsWorker, cursorWorkspaceDir, cursorCurrentChat, sessionBusyState, hermesBootstrapArgs, hermesLeaseProvider, hermesSessionId, hermesTurnPids, hermesOpenGatewayChats, hermesIsGateway, HERMES_CHAT_WINDOW_MS, attachHermesPromptTimes, museUserPrompt, museWorkspaceRoot, museUsageRow, museUsageFromRows } from "./collector.ts";
+import { providerOf, agentProviderOf, applyBackgroundHosts, childPids, processTreeSample, cleanProviderSessionId, claimWorkerLock, cpuPctFromCounters, readBattery, sqliteFileIdentity, prepareSnapshot, titleLooksBusy, cmdIsTurnInhibitor, sessionIdFrom, sessionHostsFromEnvironment, tmuxSocketFromEnvironment, parseTmuxPanes, parseTmuxClients, tmuxPaneForAncestors, linkRecentToLive, inferSessionIdsFromRecent, attachSessionTopics, localSessionSummary, cleanGeneratedSummary, activityCellIndex, parseExternalIpTrace, externalIpCacheFresh, frameSnapshot, parseJsonBounded, readRegularFileLimited, safePrompt, sessionPresentation, writePrivateStateFile, decodeProjectDir, dropPartialFirstLine, readHistoryTail, readRegularFileHead, rolloutSessionId, rolloutCwd, topicCacheHit, topicRetryBlocked, pruneTopicCache, reapStateTempFiles, parseGpuLine, parseDfRows, plausibleTimestamp, normalizeUsage, normalizeUsageLimit, ollamaHostIsLocal, topicRefinementAllowed, terminate, rateForModel, estimateValue, valueSummary, alignDailyTokens, localDayKey, loadPricing, todayValueEstimate, herdrSocketFromEnvironment, herdrClientPids, herdrWindowFor, boomuxClientShellId, boomuxWindowFor, backgroundDaemonKind, parseClaudeAgents, sessionStaleness, attachStaleness, opencodeUsageFromRows, STALE_AFTER_MS, decodeBase32, grokBotLine, grokBotRow, grokBotAttention, attachGrokBotRoster, grokSessionUsage, usageModelBreakdown, windowMatchesProvider, hermesSessionByPid, validNetDevice, observationalGitCommand, observationalGitEnv, piUserText, piSessionIdFromName, grokTurnFromUpdate, foldGrokTurnsChunk, emptyGrokFileEntry, newestGrokFiles, grokEntryFromPrev, grokUsageFilesForPrev, cursorProjectPath, cursorUserText, cursorTimestamp, cursorTranscriptBusy, cursorIsWorker, cursorWorkspaceDir, cursorCurrentChat, sessionBusyState, hermesBootstrapArgs, hermesLeaseProvider, hermesSessionId, hermesTurnPids, hermesOpenGatewayChats, hermesIsGateway, HERMES_CHAT_WINDOW_MS, attachHermesPromptTimes, museUserPrompt, museWorkspaceRoot, museUsageRow, museUsageFromRows } from "./collector.ts";
 import { sessionEventId } from "./notification-events.ts";
+
+const OFFLINE_PRELOAD = join(import.meta.dir, "tests", "collector-offline.ts");
 
 const testRoot = mkdtempSync(join(tmpdir(), "infomarchy-test-"));
 const historyFixture = join(testRoot, "history");
@@ -543,8 +545,8 @@ describe("prev.json instance files", () => {
     writeFileSync(join(fixture, "keep"), "");
 
     async function collect(id: string) {
-      const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts"), "--id", id], {
-        env: { HOME: fixture, USER: "tester", XDG_STATE_HOME: state, PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+      const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts"), "--id", id], {
+        env: { HOME: fixture, USER: "tester", XDG_STATE_HOME: state, PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -583,8 +585,8 @@ describe("history collection", () => {
       JSON.stringify({ timestamp, session_id: "session-b", prompt: "use ntn_abcdefghijklmnopqrstuvwxyz", is_bash: false }),
     ].join("\n"));
 
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts")], {
-      env: { HOME: historyFixture, USER: "tester", XDG_STATE_HOME: join(historyFixture, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: historyFixture, USER: "tester", XDG_STATE_HOME: join(historyFixture, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -619,8 +621,8 @@ describe("history collection", () => {
 
     const home = join(testRoot, "grok-home-empty");
     mkdirSync(home, { recursive: true });
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts")], {
-      env: { HOME: home, USER: "tester", GROK_HOME: root, XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: home, USER: "tester", GROK_HOME: root, XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -664,8 +666,8 @@ describe("history collection", () => {
 
     const home = join(testRoot, "hermes-empty-home");
     mkdirSync(home, { recursive: true });
-    const proc = Bun.spawn(["bun", join(import.meta.dir, "collector.ts")], {
-      env: { HOME: home, USER: "tester", HERMES_HOME: hermesHome, XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: home, USER: "tester", HERMES_HOME: hermesHome, XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -713,8 +715,8 @@ describe("history collection", () => {
       schemaVersion: 1, value: { entries: [{ kind: "message", role: "user", content: "my private conversation" }] },
     }));
 
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts")], {
-      env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -744,8 +746,8 @@ describe("history collection", () => {
     db.query("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("part_1", "msg_1", "ses_test12345", Date.now(), JSON.stringify({ type: "text", text: "inspect with password: very-secret-value" }));
     db.close();
 
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts")], {
-      env: { HOME: root, USER: "tester", XDG_DATA_HOME: data, XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: root, USER: "tester", XDG_DATA_HOME: data, XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -780,8 +782,8 @@ describe("history collection", () => {
       JSON.stringify({ type: "message", id: "m2", timestamp: new Date(ts + 1).toISOString(), message: { role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: ts + 1 } }),
     ].join("\n") + "\n");
 
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts")], {
-      env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: "/usr/bin:/bin", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_CONTAINERS: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: "/usr/bin:/bin", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_CONTAINERS: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -983,8 +985,8 @@ describe("Grok per-turn usage in a real collector run", () => {
   const dayStart = () => new Date(Date.now()).setUTCHours(0, 0, 0, 0);
   const todayAt = (i: number) => Math.min(dayStart() + i * 1000, Date.now());
   async function run(root: string): Promise<any> {
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts")], {
-      env: { TZ: "UTC", HOME: root, USER: "tester", GROK_HOME: join(root, ".grok"), XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { TZ: "UTC", HOME: root, USER: "tester", GROK_HOME: join(root, ".grok"), XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
       stdout: "pipe", stderr: "pipe",
     });
     const snap = decodeFrames(await new Response(proc.stdout).text());
@@ -1467,7 +1469,7 @@ describe("second-reviewer findings (2026-09-04)", () => {
     for (let i = 0; i < 1100; i++) lines.push(JSON.stringify({ timestamp: base - i * 1000, display: "prompt " + i + " " + "words ".repeat(40), project: "/proj/" + (i % 7), sessionId: "aaaaaaaa-bbbb-cccc-dddd-" + String(100000000000 + i) }));
     writeFileSync(join(home, ".claude", "history.jsonl"), lines.join("\n") + "\n");
     try {
-      const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts"), "--id", "bigsnap"], {
+      const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts"), "--id", "bigsnap"], {
         stdout: "pipe", stderr: "ignore",
         env: { HOME: home, USER: "tester", XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1", OLLAMA_HOST: "http://127.0.0.1:9" },
       });
@@ -1567,7 +1569,7 @@ describe("third-pass findings (Astra, 2026-09-05)", () => {
 
 describe("firm subprocess deadlines", () => {
   test("a tool that ignores SIGTERM is SIGKILLed within the grace period and reaped", async () => {
-    const proc = Bun.spawn(["bun", "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
+    const proc = Bun.spawn([process.execPath, "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
     await Bun.sleep(300); // let the child install its handler, as a real long-running tool has
     const started = performance.now();
     await terminate(proc, 200);
@@ -2182,8 +2184,8 @@ describe("Cursor", () => {
 
     const home = join(testRoot, "cursor-home-empty");
     mkdirSync(home, { recursive: true });
-    const proc = Bun.spawn(["bun", join(import.meta.dir, "collector.ts")], {
-      env: { HOME: home, USER: "tester", CURSOR_HOME: root, XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: home, USER: "tester", CURSOR_HOME: root, XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -2268,8 +2270,8 @@ describe("outbound usage gate in a real collector run", () => {
   writeFileSync(join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { expiresAt: 1000 } }), { mode: 0o600 });
   writeFileSync(join(home, ".grok", "auth.json"), JSON.stringify({ a: { key: "x".repeat(40), expires_at: "2999-01-01T00:00:00Z" } }), { mode: 0o600 });
   const collect = async (args: string[], env: Record<string, string>) => {
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts"), ...args], {
-      env: { HOME: home, USER: "tester", XDG_STATE_HOME: join(home, "state"), OMARCHY_PATH: join(root, "no-omarchy"), PATH: `${fakeBin}:/usr/bin:/bin`,
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts"), ...args], {
+      env: { HOME: home, USER: "tester", XDG_STATE_HOME: join(home, "state"), OMARCHY_PATH: join(root, "no-omarchy"), PATH: `${fakeBin}:/usr/bin:/bin`, OLLAMA_HOST: "http://127.0.0.1:9",
         INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1", ...env },
       stdout: "pipe", stderr: "pipe",
     });
@@ -2321,8 +2323,8 @@ describe("container snapshot", () => {
   test("demo data includes a containers card payload without host paths", async () => {
     const home = join(testRoot, "demo-home");
     mkdirSync(join(home, "state"), { recursive: true });
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts"), "--demo"], {
-      env: { HOME: home, USER: "tester", XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts"), "--demo"], {
+      env: { HOME: home, USER: "tester", XDG_STATE_HOME: join(home, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -2637,8 +2639,8 @@ describe("Muse session history", () => {
     mkdirSync(join(day, ".msp-view-g6"), { recursive: true });
     writeFileSync(join(day, ".msp-view-g6", "session.jsonl"), JSON.stringify(intent("hidden prompt", now)) + "\n");
 
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts")], {
-      env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: "/usr/bin:/bin", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_CONTAINERS: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: "/usr/bin:/bin", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_CONTAINERS: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -2655,8 +2657,8 @@ describe("Muse session history", () => {
   test("no Muse data directory means the provider is absent, not an empty one", async () => {
     const root = join(testRoot, "muse-none");
     mkdirSync(root, { recursive: true });
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts")], {
-      env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: "/usr/bin:/bin", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_CONTAINERS: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1" },
+    const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+      env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: "/usr/bin:/bin", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_CONTAINERS: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -2886,8 +2888,11 @@ describe("the git probe costs one process for a clean repository", () => {
   });
 
   test("repoRootFromFs agrees with git on this very checkout", async () => {
-    const out = await new Response(Bun.spawn(["git", "-C", import.meta.dir, "rev-parse", "--show-toplevel"], { stdout: "pipe", stderr: "ignore" }).stdout).text();
-    if (out.trim()) expect(repoRootFromFs(import.meta.dir)).toBe(out.trim());
+    const proc = Bun.spawn(["git", "-C", import.meta.dir, "rev-parse", "--show-toplevel"], { stdout: "pipe", stderr: "ignore" });
+    const out = (await new Response(proc.stdout).text()).trim();
+    expect(await proc.exited).toBe(0);
+    expect(out.length).toBeGreaterThan(0);
+    expect(repoRootFromFs(import.meta.dir)).toBe(out);
   });
 
   test("a cached commit is only trusted when it is the commit asked for and well formed", () => {
@@ -3076,5 +3081,498 @@ describe("Muse token usage", () => {
     expect(u).toMatchObject({ id: "muse", name: "Muse", ready: true, totalPrompts: 2, totalSessions: 2, todayTotalTokens: 136, limits: [] });
     expect(u.modelUsage.muse).toMatchObject({ inputTokens: 110, outputTokens: 26, cacheReadInputTokens: 60 });
     expect(Object.keys(u.todayTokensByModel)).toEqual(["muse"]);
+  });
+});
+
+describe("audit regression fixes (E1-02 through E1-15)", () => {
+  function writeProcStat(procRoot: string, pid: number, opts: { ppid?: number; utime?: number; stime?: number; cutime?: number; cstime?: number; rssPages?: number; childrenByTid?: Record<number, number[]> }) {
+    mkdirSync(join(procRoot, String(pid), "task"), { recursive: true });
+    // Fields after ") ": state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime ...
+    const fields = [
+      "S", opts.ppid ?? 1, pid, pid, 0, -1, 0, 0, 0, 0, 0,
+      opts.utime ?? 0, opts.stime ?? 0, opts.cutime ?? 0, opts.cstime ?? 0,
+      20, 0, 1, 0, 100,
+    ];
+    writeFileSync(join(procRoot, String(pid), "stat"), `${pid} (proc) ${fields.join(" ")}\n`);
+    writeFileSync(join(procRoot, String(pid), "statm"), `100 ${opts.rssPages ?? 10} 0 0 0 0 0\n`);
+    const map = opts.childrenByTid || { [pid]: [] };
+    for (const [tid, kids] of Object.entries(map)) {
+      const tidDir = join(procRoot, String(pid), "task", String(tid));
+      mkdirSync(tidDir, { recursive: true });
+      writeFileSync(join(tidDir, "children"), kids.join(" "));
+    }
+  }
+
+  test("[E1-02] childPids unions children across all /proc/<pid>/task/<tid>/children capped at 256 tids", () => {
+    const procRoot = mkdtempSync(join(tmpdir(), "infomarchy-proc-tids-"));
+    try {
+      const childrenByTid: Record<number, number[]> = {
+        100: [],           // main thread forked nothing
+        101: [201, 202],   // worker thread 1 forked two children
+        102: [202, 203, 0, 1], // duplicate 202 + invalid <=1 PIDs filtered out
+      };
+      writeProcStat(procRoot, 100, { childrenByTid });
+      expect(childPids(100, procRoot).sort((a, b) => a - b)).toEqual([201, 202, 203]);
+
+      // Cap at 256 tids while always preserving main thread tid === pid.
+      const manyRoot = mkdtempSync(join(tmpdir(), "infomarchy-proc-cap-"));
+      try {
+        const many: Record<number, number[]> = { 500: [9999] };
+        for (let i = 1; i <= 300; i++) many[500 + i] = [1000 + i];
+        writeProcStat(manyRoot, 500, { childrenByTid: many });
+        const found = childPids(500, manyRoot);
+        expect(found).toContain(9999);
+        expect(found.length).toBe(256);
+      } finally { rmSync(manyRoot, { recursive: true, force: true }); }
+    } finally { rmSync(procRoot, { recursive: true, force: true }); }
+  });
+
+  test("[E1-09] processTreeSample includes cutime + cstime and stays monotonic across child exit/reap", () => {
+    const procRoot = mkdtempSync(join(tmpdir(), "infomarchy-proc-ticks-"));
+    try {
+      writeProcStat(procRoot, 100, { utime: 50, stime: 10, cutime: 0, cstime: 0, childrenByTid: { 100: [200] } });
+      writeProcStat(procRoot, 200, { ppid: 100, utime: 300, stime: 40, cutime: 0, cstime: 0, childrenByTid: { 200: [] } });
+      const before = processTreeSample(100, procRoot);
+      expect(before.ticks).toBe(400);
+      expect(before.pids.sort((a, b) => a - b)).toEqual([100, 200]);
+
+      // Child runs 20 more user ticks and 5 more sys ticks, exits, and is reaped into parent's cutime/cstime.
+      rmSync(join(procRoot, "200"), { recursive: true, force: true });
+      writeProcStat(procRoot, 100, { utime: 55, stime: 12, cutime: 320, cstime: 45, childrenByTid: { 100: [] } });
+      const after = processTreeSample(100, procRoot);
+      expect(after.ticks).toBe(432);
+      expect(after.ticks).toBeGreaterThanOrEqual(before.ticks);
+    } finally { rmSync(procRoot, { recursive: true, force: true }); }
+  });
+
+  test("[E1-03] topic worker atomic claim uses live clock and tolerates fresh lock from overlapping poll", () => {
+    const dir = mkdtempSync(join(tmpdir(), "infomarchy-topic-lock-"));
+    try {
+      let clockNow = 50_000_000;
+      const alive = (lock: any, stamp: number) => topicWorkerAlive(lock, stamp, () => true);
+      const first = claimWorkerLock(dir, "topics.lock", alive, () => clockNow);
+      expect(first.claimed).toBe(true);
+      expect(topicWorkerAlive({ pid: 0, at: clockNow }, clockNow + 1000, () => false)).toBe(true);
+      expect(topicWorkerAlive({ pid: null, at: clockNow }, clockNow + 1000, () => false)).toBe(false);
+      // Second overlapping poll sees live claim at clockNow + 2000.
+      clockNow += 2_000;
+      expect(claimWorkerLock(dir, "topics.lock", alive, () => clockNow).claimed).toBe(false);
+      first.release();
+      expect(existsSync(join(dir, "topics.lock"))).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("[E1-04] estimateValue uses base rates on cumulative >200k token totals for claude-sonnet-4-5", () => {
+    const table = loadPricing();
+    const rate = rateForModel("claude-sonnet-4-5", table)!;
+    expect(rate.input_cost_per_token_above_200k_tokens).toBeGreaterThan(rate.input_cost_per_token);
+    const usage = {
+      inputTokens: 1_000_000,
+      outputTokens: 100_000,
+      cacheReadInputTokens: 2_000_000,
+      cacheCreationInputTokens: 400_000,
+    };
+    const expected =
+      usage.inputTokens * rate.input_cost_per_token +
+      usage.outputTokens * rate.output_cost_per_token +
+      usage.cacheReadInputTokens * rate.cache_read_input_token_cost +
+      usage.cacheCreationInputTokens * rate.cache_creation_input_token_cost;
+    expect(estimateValue(usage, rate)).toBeCloseTo(expected, 6);
+  });
+
+  test("[E1-06] rateForModel resolves provider-prefixed OpenCode keys to pricing.json entries", () => {
+    const table = loadPricing();
+    expect(rateForModel("anthropic/claude-opus-4-6", table)).toEqual(table["claude-opus-4-6"]);
+    expect(rateForModel("openai/gpt-5.4", table)).toEqual(table["gpt-5.4"]);
+    expect(rateForModel("google/gemini-2.5-pro", table)).toEqual(table["gemini/gemini-2.5-pro"]);
+  });
+
+  test("[E1-05] single-day OpenCode and Grok usage with heavy cacheRead reports value.today === value.lifetime", async () => {
+    const stamp = Date.now();
+    // OpenCode single-day with cacheRead = 1_000_000 on a priced model.
+    const oc = opencodeUsageFromRows([{
+      provider: "anthropic", model: "claude-opus-4-6", ts: stamp, session: "ses_cache001",
+      input: 10_000, output: 2_000, reasoning: 0, cacheRead: 1_000_000, cacheWrite: 5_000,
+    }], stamp);
+    const ocNorm = normalizeUsage(oc, stamp);
+    expect(ocNorm.todayTotalTokens).toBe(17_000); // burn unchanged
+    expect(ocNorm.value.lifetime).toBeGreaterThan(0);
+    expect(ocNorm.value.today).toBeCloseTo(ocNorm.value.lifetime, 6);
+
+    // Grok single-day via real collector run (cold pass + cached second pass reading prev-bg.json).
+    const root = mkdtempSync(join(tmpdir(), "infomarchy-grok-value-"));
+    try {
+      const sid = "01a0cafe-0000-7000-8000-000000000099";
+      const dir = join(root, ".grok", "sessions", "proj", sid);
+      mkdirSync(dir, { recursive: true });
+      const dayStart = new Date(Date.now()).setUTCHours(0, 0, 0, 0);
+      const ts = Math.min(dayStart + 5000, Date.now());
+      writeFileSync(join(dir, "updates.jsonl"), grokTurnLine(sid, "p-cache", ts, {
+        "claude-opus-4-6": { input: 1_010_000, cached: 1_000_000, output: 2_000 },
+      }) + "\n");
+      const runOnce = async () => {
+        const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+          env: { TZ: "UTC", HOME: root, USER: "tester", GROK_HOME: join(root, ".grok"), XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+          stdout: "pipe", stderr: "pipe",
+        });
+        const snap = decodeFrames(await new Response(proc.stdout).text());
+        expect(await proc.exited).toBe(0);
+        return snap.ai.usage.grok;
+      };
+      const first = await runOnce();
+      expect(first.todayTotalTokens).toBe(12_000);
+      expect(first.value.lifetime).toBeGreaterThan(0);
+      expect(first.value.today).toBeCloseTo(first.value.lifetime, 6);
+      const second = await runOnce();
+      expect(second.value.today).toBeCloseTo(second.value.lifetime, 6);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("[E1-07] providerOf, hermesIsGateway, and agentProviderOf handle wrapped and Hermes service argv forms", () => {
+    expect(providerOf(["node", "/path/claude.js", "daemon", "run"])).toBeNull();
+    expect(providerOf(["env", "ollama", "run", "qwen3"])).toBe("ollama");
+    expect(providerOf(["env", "ollama", "runner", "--model", "qwen3"])).toBe("ollama");
+    expect(providerOf(["env", "ollama", "serve"])).toBeNull();
+    expect(providerOf(["hermes", "gateway"])).toBeNull();
+    expect(providerOf(["python3", "/home/u/.hermes/bin/hermes", "serve"])).toBeNull();
+    expect(providerOf(["python3", "-m", "hermes_cli.main", "--debug", "gateway"])).toBeNull();
+
+    // hermesIsGateway recognizes direct and -m gateway forms too.
+    expect(hermesIsGateway(["hermes", "gateway"])).toBe(true);
+    expect(hermesIsGateway(["python3", "-m", "hermes_cli.main", "--debug", "gateway"])).toBe(true);
+    expect(hermesIsGateway(["python3", "/home/u/.hermes/bin/hermes", "gateway", "run"])).toBe(true);
+    expect(hermesIsGateway(["python3", "/home/u/.hermes/bin/hermes", "serve"])).toBe(false);
+    expect(hermesIsGateway(["cat", "/tmp/hermes", "gateway"])).toBe(false);
+
+    // Ancestor deduplication predicate covers lease-matched Hermes serve and active-chat gateway parents.
+    const leases = new Map([[700, "agent:main:local:dm:local-0123456789abcdef"]]);
+    expect(agentProviderOf(700, ["python3", "/home/u/.hermes/bin/hermes", "serve"], leases, false)).toBe("hermes");
+    expect(agentProviderOf(701, ["hermes", "gateway"], new Map(), true)).toBe("hermes");
+    expect(agentProviderOf(701, ["hermes", "gateway"], new Map(), false)).toBeNull();
+  });
+
+  test("[E1-08] kimiHistory filters synthetic < and / messages before counting and orders wire.jsonl newest-first", async () => {
+    const root = mkdtempSync(join(tmpdir(), "infomarchy-kimi-"));
+    try {
+      const base = join(root, ".kimi-code");
+      const oldSid = "11111111-1111-4111-8111-111111111111";
+      const newSid = "22222222-2222-4222-8222-222222222222";
+      const oldDir = join(base, "sessions", "aaa-old", oldSid, "agents", "main");
+      const newDir = join(base, "sessions", "zzz-new", newSid, "agents", "main");
+      mkdirSync(oldDir, { recursive: true });
+      mkdirSync(newDir, { recursive: true });
+      const nowMs = Date.now();
+      writeFileSync(join(base, "session_index.jsonl"), JSON.stringify({ sessionId: newSid, workDir: "/tmp/kimi-proj" }) + "\n");
+      const oldLines = Array.from({ length: 260 }, (_, i) => JSON.stringify({
+        type: "context.append_message", time: nowMs - 3600_000 - i * 1000,
+        message: { role: "user", content: [{ type: "text", text: i % 2 === 0 ? "<system-reminder>keep going</system-reminder>" : "/help" }] },
+      }));
+      const oldWire = join(oldDir, "wire.jsonl");
+      const newWire = join(newDir, "wire.jsonl");
+      writeFileSync(oldWire, oldLines.join("\n") + "\n");
+      const olderDate = new Date(nowMs - 7200_000);
+      utimesSync(oldWire, olderDate, olderDate);
+      writeFileSync(newWire, JSON.stringify({
+        type: "context.append_message", time: nowMs - 1000,
+        message: { role: "user", content: [{ type: "text", text: "fix kimi history ordering" }] },
+      }) + "\n");
+
+      const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+        env: { HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const snap = decodeFrames(await new Response(proc.stdout).text());
+      expect(await proc.exited).toBe(0);
+      expect(snap.ai.providers.kimi).toEqual({ present: true, prompts: 1 });
+      expect(snap.ai.counts.kimi.today).toBe(1);
+      const kimiRows = snap.ai.recent.filter((r: any) => r.provider === "kimi");
+      expect(kimiRows).toHaveLength(1);
+      expect(kimiRows[0]).toMatchObject({ session: newSid, project: "/tmp/kimi-proj", text: "fix kimi history ordering" });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("[E1-10] ANSI control chars round-trip through planTopicJobs -> parseTopicJobs and worker cleans lock on early exit", async () => {
+    const sid = "aaaaaaaa-1111-2222-3333-444444444444";
+    const session = { provider: "claude", pid: 42, session: sid, sessionIds: [sid], project: "infomarchy" };
+    const recent = [{ provider: "claude", session: sid, ts: 1_800_000_000_000, text: "\x1b[31merror\x1b[0m in build" }];
+    expect(safePrompt("\x1b[31merror\x1b[0m in build")).toBe("[31merror[0m in build");
+    const jobs = planTopicJobs([session], recent, {}, "gemma3:12b", 1_800_000_001_000);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].prompt).not.toContain("\x1b");
+    const parsed = parseTopicJobs(JSON.stringify(jobs));
+    expect(parsed).toEqual(jobs);
+
+    // Early return on empty jobs in --refine-topics must still remove its own topics.lock.
+    const state = mkdtempSync(join(tmpdir(), "infomarchy-topic-early-"));
+    try {
+      const stateDir = join(state, "xdg", "infomarchy");
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts"), "--refine-topics"], {
+        stdin: "pipe", stdout: "ignore", stderr: "ignore",
+        env: { HOME: state, XDG_STATE_HOME: join(state, "xdg"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9" },
+      });
+      const lockPath = join(stateDir, "topics.lock");
+      writeFileSync(lockPath, JSON.stringify({ pid: proc.pid, at: Date.now() }));
+      proc.stdin.write("[]");
+      await proc.stdin.end();
+      expect(await proc.exited).toBe(0);
+      expect(existsSync(lockPath)).toBe(false);
+    } finally { rmSync(state, { recursive: true, force: true }); }
+  });
+
+  test("[E1-11] background hosts strip inherited mux hosts before window lookup and Orca handles are reachable", () => {
+    const claudeHosts = applyBackgroundHosts(
+      [
+        { kind: "orca", label: "Orca", handle: "tab-1" },
+        { kind: "herdr", label: "Herdr w1", workspaceId: "w1" },
+        { kind: "boomux", label: "Boomux s1", shellId: "shell-12345678" },
+        { kind: "tmux", label: "tmux" },
+      ],
+      { registered: { pid: 10, sessionId: "aaaaaaaa-1111-2222-3333-444444444444", jobId: "2f866b35", kind: "background", name: "bg", status: "idle", state: "", cwd: "/tmp" } },
+    );
+    expect(claudeHosts.map(h => h.kind)).toEqual(["tmux", "background"]);
+    expect(claudeHosts.find(h => h.kind === "background")?.attachId).toBe("2f866b35");
+
+    const cursorHosts = applyBackgroundHosts(
+      [{ kind: "herdr", label: "Herdr w1", paneId: "w1:p1" }, { kind: "orca", label: "Orca", handle: "tab-2" }],
+      { isCursorWorker: true },
+    );
+    expect(cursorHosts.map(h => h.kind)).toEqual(["background"]);
+
+    // Non-background interactive session keeps its mux host intact.
+    const interactiveHosts = applyBackgroundHosts(
+      [{ kind: "orca", label: "Orca", handle: "tab-3" }],
+      { registered: { pid: 11, sessionId: "", jobId: "", kind: "interactive", name: "", status: "idle", state: "", cwd: "/tmp" } },
+    );
+    expect(interactiveHosts.map(h => h.kind)).toEqual(["orca"]);
+
+    // Orca with a handle is attachable (never marked stale); Orca without handle is unreachable.
+    const old = Date.now() - STALE_AFTER_MS - 3600_000;
+    const orcaLive = sessionStaleness({ hosts: [{ kind: "orca", label: "Orca", handle: "tab-42" }], topicAt: old });
+    expect(orcaLive.unattended).toBe(false);
+    expect(orcaLive.stale).toBe(false);
+    const orcaBare = sessionStaleness({ hosts: [{ kind: "orca", label: "Orca" }], topicAt: old });
+    expect(orcaBare.unattended).toBe(true);
+    expect(orcaBare.stale).toBe(true);
+  });
+
+  test("[E1-12] --fleet-sessions spawns zero git, gh, or nvidia-smi processes and avoids false stale flags", async () => {
+    const base = mkdtempSync(join(tmpdir(), "infomarchy-fleet-light-"));
+    const sleepBin = Bun.which("sleep") || "/usr/bin/sleep";
+    let agentPid = 0;
+    try {
+      const home = join(base, "home"), repo = join(base, "repo"), shim = join(base, "shim"), state = join(home, "state");
+      const log = join(base, "calls.log");
+      mkdirSync(home, { recursive: true }); mkdirSync(repo, { recursive: true }); mkdirSync(shim, { recursive: true });
+      mkdirSync(join(repo, ".git"), { recursive: true });
+      writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
+      for (const bin of ["git", "gh", "nvidia-smi"]) {
+        writeFileSync(join(shim, bin), `#!/bin/sh\necho "${bin} $*" >> "${log}"\nexit 0\n`, { mode: 0o755 });
+      }
+      symlinkSync(sleepBin, join(base, "claude"));
+      const launched = Bun.spawnSync(["sh", "-c", '"$1" 300 >/dev/null 2>&1 </dev/null & echo $!', "sh", join(base, "claude")], { cwd: repo, stdout: "pipe", stderr: "ignore" });
+      agentPid = Number(launched.stdout.toString().trim());
+      expect(agentPid).toBeGreaterThan(1);
+
+      const proc = Bun.spawn([process.execPath, join(import.meta.dir, "collector.ts"), "--fleet-sessions"], {
+        env: { HOME: home, USER: "tester", XDG_STATE_HOME: state, PATH: `${shim}:${process.env.PATH || ""}` },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const out = await new Response(proc.stdout).text();
+      expect(await proc.exited).toBe(0);
+      const payload = JSON.parse(out);
+      expect(payload.v).toBe(1);
+      const found = payload.sessions.find((s: any) => s.pid === agentPid);
+      expect(found).toBeTruthy();
+      expect(found.stale).toBe(false);
+      expect(existsSync(log)).toBe(false);
+      expect(existsSync(join(state, "infomarchy", "git-refresh.lock"))).toBe(false);
+
+      // Direct check: skipStale keeps unattended old sessions from falsely reporting stale when topicAt was skipped.
+      const old = Date.now() - STALE_AFTER_MS - 3600_000;
+      expect(sessionStaleness({ startedAt: old, topicAt: 0, hosts: [], window: null, busy: false }, Date.now(), { skipStale: true }).stale).toBe(false);
+      const list = [{ startedAt: old, topicAt: 0, hosts: [], window: null, busy: false }] as any[];
+      attachStaleness(list, Date.now(), { skipStale: true });
+      expect(list[0].stale).toBe(false);
+    } finally {
+      if (agentPid > 1) try { process.kill(agentPid); } catch {}
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("[E1-13] Hermes colon gateway lease IDs match in linkRecentToLive, attachSessionTopics, planTopicJobs, and inferSessionIdsFromRecent", () => {
+    const route = "agent:main:local:dm:local-0123456789abcdef";
+    expect(cleanProviderSessionId("hermes", route)).toBe(route);
+    expect(cleanProviderSessionId("claude", route)).toBe("");
+
+    const sessions = [{
+      provider: "hermes", pid: 704, project: "infomarchy", cwd: "~/infomarchy", startedAt: 1000,
+      session: route, sessionIds: [route], window: { address: "0xbeef", workspace: 3 },
+    }];
+    const recent = [{ provider: "hermes", session: route, project: "~/infomarchy", ts: 2000, text: "investigate gateway routing timeout" }];
+
+    const linked = linkRecentToLive(recent, sessions);
+    expect(linked[0].live).toBe(true);
+    expect(linked[0].window).toEqual({ address: "0xbeef", workspace: 3 });
+
+    attachSessionTopics(sessions, recent);
+    expect((sessions[0] as any).topicAt).toBe(2000);
+    expect((sessions[0] as any).topic).toMatch(/gateway|routing|timeout/i);
+
+    const jobs = planTopicJobs(sessions, recent, {}, "gemma3:12b", 3000);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].key).toBe("hermes:" + route);
+    expect(parseTopicJobs(JSON.stringify(jobs))).toEqual(jobs);
+
+    // Inference also accepts Hermes colon IDs.
+    const inferred = [{ provider: "hermes", cwd: "~/infomarchy", startedAt: 1500, session: "", sessionIds: [] }];
+    inferSessionIdsFromRecent(inferred, recent);
+    expect(inferred[0].sessionIds).toEqual([route]);
+  });
+
+  test("[E1-14] OpenCode rejects 2099 timestamps, invalidates identity on -wal changes, and preserves lifetime total past 7 days", async () => {
+    const stamp = Date.UTC(2026, 8, 10, 12);
+    expect(opencodeUsageFromRows([{
+      provider: "openai", model: "gpt-5.4", ts: Date.UTC(2099, 0, 1), session: "ses_future01",
+      input: 100, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0,
+    }], stamp)).toBeNull();
+
+    const dir = mkdtempSync(join(tmpdir(), "infomarchy-opencode-wal-"));
+    try {
+      const dbPath = join(dir, "opencode.db");
+      writeFileSync(dbPath, "sqlite");
+      const id0 = sqliteFileIdentity(dbPath);
+      expect(id0.length).toBeGreaterThan(0);
+      writeFileSync(dbPath + "-wal", "wal-1");
+      const id1 = sqliteFileIdentity(dbPath);
+      expect(id1).not.toBe(id0);
+      writeFileSync(dbPath + "-wal", "wal-1-grown");
+      const id2 = sqliteFileIdentity(dbPath);
+      expect(id2).not.toBe(id1);
+
+      // Real collector run with WAL mode and old (>7d) prompts verifying counts.opencode.total and WAL cache invalidation.
+      const root = join(dir, "home");
+      const data = join(root, "data");
+      const ocDir = join(data, "opencode");
+      mkdirSync(ocDir, { recursive: true });
+      const realDb = new Database(join(ocDir, "opencode.db"));
+      realDb.exec("PRAGMA journal_mode=WAL;");
+      realDb.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+      `);
+      const oldTs = Date.now() - 20 * 86_400_000;
+      const nowTs = Date.now();
+      realDb.query("INSERT INTO session VALUES (?, ?)").run("ses_waltest01", join(root, "proj"));
+      realDb.query("INSERT INTO message VALUES (?, ?, ?, ?)").run("m_old1", "ses_waltest01", oldTs, JSON.stringify({ role: "user" }));
+      realDb.query("INSERT INTO message VALUES (?, ?, ?, ?)").run("m_old2", "ses_waltest01", oldTs + 1000, JSON.stringify({ role: "user" }));
+      realDb.query("INSERT INTO message VALUES (?, ?, ?, ?)").run("m_now1", "ses_waltest01", nowTs, JSON.stringify({ role: "user" }));
+      realDb.query("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p_now1", "m_now1", "ses_waltest01", nowTs, JSON.stringify({ type: "text", text: "fresh prompt" }));
+
+      const runOnce = async () => {
+        const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+          env: { HOME: root, USER: "tester", XDG_DATA_HOME: data, XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "", OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_SKIP_EXTERNAL_IP: "1", INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1" },
+          stdout: "pipe", stderr: "pipe",
+        });
+        const snap = decodeFrames(await new Response(proc.stdout).text());
+        expect(await proc.exited).toBe(0);
+        return snap;
+      };
+
+      const snap1 = await runOnce();
+      expect(snap1.ai.counts.opencode.today).toBe(1);
+      expect(snap1.ai.counts.opencode.total).toBe(3);
+
+      // Insert another prompt while DB stays open in WAL mode (only -wal grows).
+      realDb.query("INSERT INTO message VALUES (?, ?, ?, ?)").run("m_now2", "ses_waltest01", nowTs + 1000, JSON.stringify({ role: "user" }));
+      realDb.query("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p_now2", "m_now2", "ses_waltest01", nowTs + 1000, JSON.stringify({ type: "text", text: "second prompt" }));
+      const snap2 = await runOnce();
+      expect(snap2.ai.counts.opencode.total).toBe(4);
+      realDb.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("[E1-15] cpu clamp, battery Device skip, backward-clock guards, prepareSnapshot, Codex thread_name redaction, and fleet host filter", async () => {
+    // CPU clamping
+    expect(cpuPctFromCounters(200, 100, 50, 50)).toBe(0);   // idle delta > total delta -> clamped to 0
+    expect(cpuPctFromCounters(40, 100, 50, 50)).toBe(100);  // idle went down -> clamped to 100
+    expect(cpuPctFromCounters(75, 100, 50, 50)).toBe(50);
+    expect(cpuPctFromCounters(50, 50, 50, 50)).toBeNull();
+
+    // Battery skips scope=Device peripherals
+    const psDir = mkdtempSync(join(tmpdir(), "infomarchy-power-"));
+    try {
+      mkdirSync(join(psDir, "hidpp_battery_0"), { recursive: true });
+      writeFileSync(join(psDir, "hidpp_battery_0", "type"), "Battery\n");
+      writeFileSync(join(psDir, "hidpp_battery_0", "scope"), "Device\n");
+      writeFileSync(join(psDir, "hidpp_battery_0", "capacity"), "35\n");
+      writeFileSync(join(psDir, "hidpp_battery_0", "status"), "Discharging\n");
+      expect(readBattery(psDir)).toBeNull();
+
+      mkdirSync(join(psDir, "BAT0"), { recursive: true });
+      writeFileSync(join(psDir, "BAT0", "type"), "Battery\n");
+      writeFileSync(join(psDir, "BAT0", "scope"), "System\n");
+      writeFileSync(join(psDir, "BAT0", "capacity"), "88\n");
+      writeFileSync(join(psDir, "BAT0", "status"), "Charging\n");
+      expect(readBattery(psDir)).toEqual({ name: "BAT0", pct: 88, status: "Charging" });
+    } finally { rmSync(psDir, { recursive: true, force: true }); }
+
+    // Backward-clock guards
+    expect(topicRetryBlocked({ v: 2, fingerprint: "f", model: "m", failedAt: 5000 }, "f", "m", 4000)).toBe(false);
+    expect(grokBillingRefreshDue({ attemptedAt: 5_000_000 }, 4_000_000)).toBe(true);
+    // claudeRefreshDue keeps the 1-minute backward slew floor (existing contract) while unblocking large future jumps.
+    expect(claudeRefreshDue(10_000_000 + 60_000, 10_000_000, true, "bg")).toBe(false);
+    expect(claudeRefreshDue(10_000_000 + 20 * 60_000, 10_000_000, true, "bg")).toBe(true);
+
+    // prepareSnapshot sanitizes strings & matches framed output
+    const prepared = prepareSnapshot({ text: "hi\x07there " + "a".repeat(600) });
+    expect(prepared.sanitized.text).not.toContain("\x07");
+    expect(prepared.sanitized.text.length).toBe(512);
+    expect(decodeFrames(frameSnapshot({ text: "hi\x07there " + "a".repeat(600) }))).toEqual(prepared.sanitized);
+
+    // Real collector run: web-snapshot.json is sanitized, Codex thread_name is redacted, removed fleet host is filtered out.
+    const root = mkdtempSync(join(tmpdir(), "infomarchy-e1-15-"));
+    try {
+      const stateDir = join(root, "state", "infomarchy");
+      const codexDir = join(root, ".codex");
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      mkdirSync(codexDir, { recursive: true });
+      writeFileSync(join(stateDir, "web.json"), JSON.stringify({ listening: true }));
+      writeFileSync(join(stateDir, "fleet.json"), JSON.stringify({
+        checkedAt: Date.now(),
+        results: [
+          { label: "KeepBox", host: "keep-box", ok: true, agents: [{ provider: "claude", pid: 10 }], checkedAt: Date.now(), latencyMs: 5 },
+          { label: "GoneBox", host: "gone-box", ok: true, agents: [{ provider: "codex", pid: 20 }], checkedAt: Date.now(), latencyMs: 5 },
+        ],
+      }));
+      writeFileSync(join(codexDir, "session_index.jsonl"), JSON.stringify({
+        id: "01a0547b-d5fb-7923-afd8-5e3a8ee3e715",
+        thread_name: "deploy\x07 with password: super-secret-thread",
+        updated_at: new Date().toISOString(),
+      }) + "\n");
+
+      const proc = Bun.spawn([process.execPath, "--preload", OFFLINE_PRELOAD, join(import.meta.dir, "collector.ts")], {
+        env: {
+          HOME: root, USER: "tester", XDG_STATE_HOME: join(root, "state"), PATH: process.env.PATH || "",
+          OLLAMA_HOST: "http://127.0.0.1:9", INFOMARCHY_FLEET_HOSTS: "KeepBox=keep-box",
+          INFOMARCHY_SKIP_FLEET_SESSIONS: "1", INFOMARCHY_SKIP_EXTERNAL_IP: "1",
+          INFOMARCHY_SKIP_GITHUB: "1", INFOMARCHY_SKIP_GIT_REFRESH: "1", INFOMARCHY_SKIP_CONTAINERS: "1",
+        },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const snap = decodeFrames(await new Response(proc.stdout).text());
+      expect(await proc.exited).toBe(0);
+
+      // Codex thread_name redacted
+      expect(snap.ai.providers.codex.threads[0].name).toBe("deploy  with password: [redacted]");
+      expect(JSON.stringify(snap)).not.toContain("super-secret-thread");
+      // Removed fleet host filtered out immediately from fresh cache
+      expect(snap.ai.fleet.map((r: any) => r.host)).toEqual(["keep-box"]);
+      // web-snapshot.json matches sanitized snapshot payload
+      const webSnapText = readFileSync(join(stateDir, "web-snapshot.json"), "utf8");
+      expect(JSON.parse(webSnapText)).toEqual(snap);
+      expect(webSnapText).not.toContain("\x07");
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

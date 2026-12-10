@@ -5,7 +5,7 @@
 // XDG_*, /proc and /sys. Missing tools/dirs degrade to nulls, never crash.
 
 import {
-  chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync,
+  chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync,
   mkdirSync, openSync, readlinkSync, readdirSync, readSync, realpathSync, renameSync,
   unlinkSync, writeSync,
 } from "fs";
@@ -499,7 +499,8 @@ async function fleetActivity() {
     try { writePrivateStateFile(STATE_DIR, basename(FLEET_FILE), JSON.stringify(refreshed)); } catch {}
     rows = fleetSnapshot(refreshed);
   } else {
-    rows = fleetSnapshot(store);
+    const wanted = new Set(hosts.map(h => h.host));
+    rows = fleetSnapshot({ ...store, results: store.results.filter(r => wanted.has(r.host)) });
   }
   return await attachFleetSessions(rows, hosts);
 }
@@ -590,14 +591,19 @@ async function hermesUsageActivity() {
 }
 
 // ---------------------------------------------------------------- machine
+export function cpuPctFromCounters(idle: number, total: number, prevIdle: number, prevTotal: number): number | null {
+  if (![idle, total, prevIdle, prevTotal].every(Number.isFinite) || total <= prevTotal) return null;
+  const raw = 100 * (1 - (idle - prevIdle) / (total - prevTotal));
+  return Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : null;
+}
 function cpu() {
   const line = (read("/proc/stat") || "").split("\n")[0].split(/\s+/).slice(1).map(Number);
   const idle = line[3] + line[4], total = line.reduce((a, b) => a + b, 0);
   let pct: number | null = null;
   if (prev.cpu && total > prev.cpu.total && dt >= MIN_RATE_DT) {
-    pct = 100 * (1 - (idle - prev.cpu.idle) / (total - prev.cpu.total));
-  } else if (dt > 0 && dt < MIN_RATE_DT && typeof prev.cpu?.pct === "number") {
-    pct = prev.cpu.pct;
+    pct = cpuPctFromCounters(idle, total, prev.cpu.idle, prev.cpu.total);
+  } else if (dt > 0 && dt < MIN_RATE_DT && typeof prev.cpu?.pct === "number" && Number.isFinite(prev.cpu.pct)) {
+    pct = Math.max(0, Math.min(100, prev.cpu.pct));
   }
   const load = (read("/proc/loadavg") || "0 0 0").split(" ").slice(0, 3).map(Number);
   const cores = (read("/proc/cpuinfo") || "").split("\n").filter(l => l.startsWith("processor")).length;
@@ -724,14 +730,20 @@ async function ping() {
   const ok = Number.isFinite(ms) && ms >= 0 && ms < 60_000;
   return { host: "1.1.1.1", label: "cloudflare", ms: ok ? ms : null, ok };
 }
-function battery() {
-  for (const d of ls("/sys/class/power_supply")) {
-    const base = `/sys/class/power_supply/${d}`;
+export function readBattery(powerSupplyDir = "/sys/class/power_supply"): { name: string; pct: number; status: string } | null {
+  for (const d of ls(powerSupplyDir)) {
+    const base = `${powerSupplyDir}/${d}`;
     if ((read(`${base}/type`) || "").trim() !== "Battery") continue;
+    // Wireless peripherals (mice, keyboards, headsets) expose type=Battery
+    // with scope=Device; only system batteries count here.
+    if ((read(`${base}/scope`) || "").trim() === "Device") continue;
     const cap = read(`${base}/capacity`), st = read(`${base}/status`);
     if (cap) return { name: d, pct: +cap, status: (st || "").trim() };
   }
   return null;
+}
+function battery() {
+  return readBattery();
 }
 export function parseGpuLine(out: string): { name: string; util: number; memUsed: number; memTotal: number; temp: number } | null {
   const r = String(out || "").trim().split("\n")[0]?.split(",").map(s => s.trim());
@@ -799,6 +811,9 @@ export function hermesSessionId(value: unknown): string {
   const id = String(value || "").trim();
   return /^[A-Za-z0-9][A-Za-z0-9_:-]{7,255}$/.test(id) ? id : "";
 }
+export function cleanProviderSessionId(provider: string, value: unknown): string {
+  return provider === "hermes" ? hermesSessionId(value) : cleanSessionId(value);
+}
 export function hermesSessionByPid(raw: unknown): Map<number, string> {
   const byPid = new Map<number, string>();
   for (const entry of hermesLeaseEntries(raw)) {
@@ -832,8 +847,18 @@ export function hermesOpenGatewayChats(rows: unknown, stamp = now): string[] {
     .sort((a, b) => b.at - a.at)
     .map(chat => chat.id);
 }
+function hermesCommandArgs(cmd: string[]): string[] | null {
+  const boot = hermesBootstrapArgs(cmd);
+  if (boot) return boot;
+  const limit = INTERPRETERS.test(cmd[0] || "") ? Math.min(cmd.length, 3) : Math.min(cmd.length, 1);
+  const re = /(^|\/)(hermes|hermes_cli\.main)(\.js|\.mjs|\.py)?$/;
+  for (let idx = 0; idx < limit; idx++) {
+    if (re.test(cmd[idx] || "")) return cmd.slice(idx + 1);
+  }
+  return null;
+}
 export function hermesIsGateway(cmd: string[]): boolean {
-  const args = hermesBootstrapArgs(cmd);
+  const args = hermesCommandArgs(cmd);
   return !!args && (args.find(a => !a.startsWith("-")) || "") === "gateway";
 }
 function hermesGatewayChats(): string[] {
@@ -868,7 +893,7 @@ export function attachHermesPromptTimes(sessions: any[], lastPromptAt: Map<strin
 function hermesLastPromptTimes(sessions: any[]): Map<string, number> {
   const out = new Map<string, number>();
   const ids = [...new Set(sessions.filter(s => s?.provider === "hermes")
-    .flatMap(s => (Array.isArray(s.sessionIds) ? s.sessionIds : []).map((id: any) => cleanSessionId(id)).filter(Boolean)))].slice(0, 64);
+    .flatMap(s => (Array.isArray(s.sessionIds) ? s.sessionIds : []).map((id: any) => cleanProviderSessionId("hermes", id)).filter(Boolean)))].slice(0, 64);
   if (!ids.length) return out;
   const home = process.env.HERMES_HOME || join(HOME, ".hermes");
   const path = join(home, "state.db");
@@ -962,6 +987,16 @@ export function hermesLeaseProvider(cmd: string[], pid: number, leases: Map<numb
   if (!leases.has(pid)) return null;
   return hermesBootstrapArgs(cmd) || cmd.some(a => /hermes_cli|(^|\/)hermes$/.test(a)) ? "hermes" : null;
 }
+export function agentProviderOf(
+  pid: number,
+  cmd: string[],
+  hermesByPid: Map<number, string>,
+  hasGatewayChats: boolean,
+): string | null {
+  return providerOf(cmd)
+    || hermesLeaseProvider(cmd, pid, hermesByPid)
+    || (hasGatewayChats && hermesIsGateway(cmd) ? "hermes" : null);
+}
 export function providerOf(cmd: string[]): string | null {
   const hermesArgs = hermesBootstrapArgs(cmd);
   if (hermesArgs) {
@@ -971,25 +1006,23 @@ export function providerOf(cmd: string[]): string | null {
   // Only argv[0] identifies a program. argv[1..2] count solely when argv[0]
   // is an interpreter/launcher, otherwise `cat /tmp/claude` or
   // `vim notes/codex` becomes a phantom agent with repo scans and alerts.
-  const candidates = INTERPRETERS.test(cmd[0] || "") ? cmd.slice(0, 3) : cmd.slice(0, 1);
-  for (const arg of candidates) {
+  const limit = INTERPRETERS.test(cmd[0] || "") ? Math.min(cmd.length, 3) : Math.min(cmd.length, 1);
+  for (let idx = 0; idx < limit; idx++) {
+    const arg = cmd[idx] || "";
     for (const [name, re] of PROVIDERS) if (re.test(arg)) {
-      if (name === "ollama" && !(cmd[1] === "run" || cmd[1] === "runner")) return null; // only chats/runners, not the daemon
+      const rest = cmd.slice(idx + 1);
+      if (name === "ollama" && !(rest[0] === "run" || rest[0] === "runner")) return null; // only chats/runners, not the daemon
       // Codex app-server / mcp-server are long-lived daemons, not a desk session.
-      if (name === "codex" && cmd.some(a => a === "app-server" || a === "mcp-server")) return null;
+      if (name === "codex" && rest.some(a => a === "app-server" || a === "mcp-server")) return null;
       // `claude daemon run` is Claude Code's background-session supervisor. It
       // showed up as a card ("Improving Pi", cwd ~) with nothing to click.
-      if (name === "claude" && cmd[1] === "daemon") return null;
-      // Hermes launched via `python -m hermes_cli.main <subcommand>` runs a
-      // service/daemon (gateway, proxy, cron, send, ...), not a desk session —
-      // those must not become cards. A bare `hermes`, `hermes --yolo`, or the
-      // direct-script `.../hermes` (no subcommand) is a live interactive turn
-      // and counts. The -m module form puts the subcommand at argv[2] when the
-      // interpreter is argv[0] and "-m" is argv[1].
+      if (name === "claude" && rest[0] === "daemon") return null;
+      // Hermes service subcommands (gateway, proxy, cron, serve, ...) are
+      // daemons, not desk sessions, regardless of direct, wrapper, or `-m`
+      // invocation — scan the first non-flag arg after the Hermes token.
       if (name === "hermes") {
-        const mod = cmd[0] && /(^|\/)(python[0-9.]*)$/.test(cmd[0]) && cmd[1] === "-m";
-        if (mod && /(^|\/)hermes_cli\.main$/.test(cmd[2] || "") && cmd[3]
-            && HERMES_SERVICE_COMMANDS.test(cmd[3])) return null;
+        const sub = rest.find(a => !a.startsWith("-")) || "";
+        if (HERMES_SERVICE_COMMANDS.test(sub)) return null;
       }
       // Grok Bot is Electron: the zygote/renderer/gpu/utility helpers all carry
       // the same argv[0] as the browser process, and the local-exec daemon runs
@@ -1245,24 +1278,40 @@ export function sessionIdFrom(provider: string, cmd: string[], environ = ""): st
   }
   return "";
 }
-function childPids(pid: number): number[] {
-  return (read(`/proc/${pid}/task/${pid}/children`) || "").trim().split(/\s+/).filter(Boolean).map(Number);
+const MAX_TASK_TIDS = 256;
+export function childPids(pid: number, procRoot = "/proc"): number[] {
+  const listed = ls(`${procRoot}/${pid}/task`).filter(t => /^\d+$/.test(t));
+  const pidStr = String(pid);
+  const tids = listed.includes(pidStr)
+    ? [pidStr, ...listed.filter(t => t !== pidStr)].slice(0, MAX_TASK_TIDS)
+    : listed.length ? listed.slice(0, MAX_TASK_TIDS) : [pidStr];
+  const seen = new Set<number>();
+  for (const tid of tids) {
+    const raw = read(`${procRoot}/${pid}/task/${tid}/children`) || "";
+    for (const part of raw.trim().split(/\s+/)) {
+      if (!part) continue;
+      const child = Number(part);
+      if (Number.isInteger(child) && child > 1) seen.add(child);
+    }
+  }
+  return [...seen];
 }
-function processTreeSample(pid: number) {
+export function processTreeSample(pid: number, procRoot = "/proc") {
   const queue = [pid], seen = new Set<number>();
   let ticks = 0, rss = 0;
   while (queue.length) {
     const candidate = queue.shift()!;
     if (!candidate || seen.has(candidate)) continue;
     seen.add(candidate);
-    const stat = read(`/proc/${candidate}/stat`);
+    const stat = read(`${procRoot}/${candidate}/stat`);
     if (stat) {
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      ticks += Number(fields[11] || 0) + Number(fields[12] || 0);
+      // utime + stime + cutime + cstime: keep CPU totals monotonic when children exit and get reaped.
+      ticks += Number(fields[11] || 0) + Number(fields[12] || 0) + Number(fields[13] || 0) + Number(fields[14] || 0);
     }
-    const statm = (read(`/proc/${candidate}/statm`) || "").trim().split(/\s+/);
+    const statm = (read(`${procRoot}/${candidate}/statm`) || "").trim().split(/\s+/);
     rss += Number(statm[1] || 0) * 4096;
-    queue.push(...childPids(candidate));
+    queue.push(...childPids(candidate, procRoot));
   }
   return { ticks, rss, pids: [...seen] };
 }
@@ -1326,12 +1375,12 @@ export function linkRecentToLive(recentEntries: any[], sessions: any[]): any[] {
   for (const session of sessions) {
     const ids = Array.isArray(session.sessionIds) ? session.sessionIds : [session.session];
     for (const value of ids) {
-      const id = cleanSessionId(value);
+      const id = cleanProviderSessionId(session.provider, value);
       if (id) liveBySession.set(`${session.provider}\0${id}`, session);
     }
   }
   return recentEntries.map(entry => {
-    const id = cleanSessionId(entry.session);
+    const id = cleanProviderSessionId(entry.provider, entry.session);
     const live = id ? liveBySession.get(`${entry.provider}\0${id}`) : null;
     return {
       ...entry,
@@ -1367,9 +1416,9 @@ function topicProjectLabel(session: any): string {
 
 function exactSessionEntries(session: any, recentEntries: any[]): any[] {
   const ids = new Set((Array.isArray(session.sessionIds) ? session.sessionIds : [session.session])
-    .map((value: any) => cleanSessionId(value)).filter(Boolean));
+    .map((value: any) => cleanProviderSessionId(session.provider, value)).filter(Boolean));
   if (!ids.size) return [];
-  return recentEntries.filter(entry => entry.provider === session.provider && ids.has(cleanSessionId(entry.session)))
+  return recentEntries.filter(entry => entry.provider === session.provider && ids.has(cleanProviderSessionId(entry.provider, entry.session)))
     .sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0)).slice(0, 5);
 }
 
@@ -1444,7 +1493,7 @@ export function attachSessionTopics(sessions: any[], recentEntries: any[]): any[
 // nothing to attach to), not busy, and its newest prompt — or its launch, if
 // it never got one — older than STALE_AFTER_MS. Flagged, never auto-killed.
 export const STALE_AFTER_MS = 6 * 3600_000;
-export function sessionStaleness(session: any, stamp = now): { idleSince: number; idleMs: number; unattended: boolean; stale: boolean } {
+export function sessionStaleness(session: any, stamp = now, options: { skipStale?: boolean } = {}): { idleSince: number; idleMs: number; unattended: boolean; stale: boolean } {
   const idleSince = Math.max(Number(session.topicAt || 0), Number(session.startedAt || 0)) || stamp;
   const idleMs = Math.max(0, stamp - idleSince);
   const hosts: any[] = Array.isArray(session.hosts) ? session.hosts : [];
@@ -1455,9 +1504,14 @@ export function sessionStaleness(session: any, stamp = now): { idleSince: number
   // unattended and went stale at 6 hours — live ones included. On a desk where
   // every agent runs in herdr that is the whole session list wearing STALE.
   const herdrReachable = (host: any) => host.kind === "herdr" && !!(host.workspaceId || host.tabId || host.paneId);
-  const attachable = hosts.some(host => host && (herdrReachable(host) || (host.kind === "boomux" && host.shellId) || (host.kind === "background" && host.attachId)));
+  const attachable = hosts.some(host => host && (
+    herdrReachable(host)
+    || (host.kind === "orca" && !!host.handle)
+    || (host.kind === "boomux" && host.shellId)
+    || (host.kind === "background" && host.attachId)
+  ));
   const unattended = background || (!session.window && !attachable);
-  return { idleSince, idleMs, unattended, stale: unattended && !session.busy && idleMs >= STALE_AFTER_MS };
+  return { idleSince, idleMs, unattended, stale: !options.skipStale && unattended && !session.busy && idleMs >= STALE_AFTER_MS };
 }
 // Four sources disagree about whether an agent is working, and the order
 // matters more than any of them. An agent that reports its own state is
@@ -1481,9 +1535,9 @@ export function sessionBusyState(options: {
   if (options.provider === "grok") return !!options.turnBusy;
   return !!options.titleBusy || !!options.turnBusy;
 }
-export function attachStaleness(sessions: any[], stamp = now): any[] {
+export function attachStaleness(sessions: any[], stamp = now, options: { skipStale?: boolean } = {}): any[] {
   for (const session of sessions) {
-    const info = sessionStaleness(session, stamp);
+    const info = sessionStaleness(session, stamp, options);
     session.idleSince = info.idleSince;
     session.stale = info.stale;
   }
@@ -1507,7 +1561,7 @@ export function topicCacheHit(cached: any, fingerprint: string, model: string): 
 export function topicRetryBlocked(cached: any, fingerprint: string, model: string, stamp: number): boolean {
   if (!cached || cached.v !== TOPIC_CACHE_VERSION || cached.fingerprint !== fingerprint || cached.model !== model) return false;
   const failedAt = Number(cached.failedAt || 0);
-  return failedAt > 0 && stamp - failedAt < TOPIC_RETRY_MS;
+  return failedAt > 0 && stamp >= failedAt && stamp - failedAt < TOPIC_RETRY_MS;
 }
 // Keys are provider:sessionId. Dead sessions would accumulate forever, and an
 // oversized prev-*.json silently fails to write, killing every rate stat.
@@ -1573,9 +1627,11 @@ export function parseTopicCache(text: string | null): Record<string, any> {
   return cache;
 }
 
+const TOPIC_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 function topicPrompt(session: any, entries: any[]): string {
-  return "Summarize the current work as a specific 3-7 word gerund phrase. Do not quote a request. No punctuation or preamble.\nProject: " +
-    topicProjectLabel(session) + "\nRecent requests:\n" + entries.map(entry => "- " + String(entry.text || "").slice(0, 320)).join("\n");
+  const raw = "Summarize the current work as a specific 3-7 word gerund phrase. Do not quote a request. No punctuation or preamble.\nProject: " +
+    topicProjectLabel(session) + "\nRecent requests:\n" + entries.map(entry => "- " + String(entry.text || "").replace(TOPIC_CONTROL_CHARS, "").slice(0, 320)).join("\n");
+  return raw.replace(TOPIC_CONTROL_CHARS, "");
 }
 
 // Applies every cached rewording to its session and returns what is still
@@ -1586,7 +1642,7 @@ export function planTopicJobs(sessions: any[], recentEntries: any[], cache: Reco
   for (const session of sessions) {
     const entries = exactSessionEntries(session, recentEntries);
     if (!entries.length) continue;
-    const ids = (session.sessionIds || []).map((value: any) => cleanSessionId(value)).filter(Boolean);
+    const ids = (session.sessionIds || []).map((value: any) => cleanProviderSessionId(session.provider, value)).filter(Boolean);
     const key = `${session.provider}:${ids[0] || session.pid}`;
     const fingerprint = String(Bun.hash(JSON.stringify(entries.map(entry => [entry.ts, entry.text]))));
     const cached = cache[key];
@@ -1610,19 +1666,90 @@ export function parseTopicJobs(text: string): TopicJob[] {
   for (const item of parsed.slice(0, MAX_TOPIC_REQUESTS)) {
     if (!item || typeof item !== "object") continue;
     const { key, fingerprint, model, prompt } = item as any;
-    if (!plain(key, 200) || !plain(fingerprint, 40) || !plain(model, 128) || !plain(prompt, 6000)) continue;
+    if (!plain(key, 280) || !plain(fingerprint, 40) || !plain(model, 128) || !plain(prompt, 6000)) continue;
     jobs.push({ key, fingerprint, model, prompt });
   }
   return jobs;
 }
 
+export const TOPIC_CLAIM_GRACE_MS = 10_000;
 export function topicWorkerAlive(lock: any, stamp: number, isAlive: (pid: number) => boolean): boolean {
-  const pid = Number(lock?.pid), at = Number(lock?.at);
-  return Number.isInteger(pid) && pid > 1 && Number.isFinite(at) && at > 0
-    && stamp - at < TOPIC_WORKER_MAX_MS + 5000 && stamp >= at - 1000 && isAlive(pid);
+  const pid = typeof lock?.pid === "number" ? lock.pid : NaN;
+  const at = typeof lock?.at === "number" ? lock.at : NaN;
+  if (!Number.isFinite(at) || at <= 0 || stamp < at - 1000) return false;
+  if (pid === 0) return stamp - at < TOPIC_CLAIM_GRACE_MS;
+  return Number.isInteger(pid) && pid > 1 && stamp - at < TOPIC_WORKER_MAX_MS + 5000 && isAlive(pid);
 }
 function processAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error: any) { return error?.code === "EPERM"; }
+}
+function readLockWithStat(path: string): { dev: number; ino: number; lock: any } | null {
+  let before;
+  try { before = lstatSync(path); } catch { return null; }
+  if (before.isSymbolicLink()) return { dev: before.dev, ino: before.ino, lock: null };
+  if (!before.isFile()) return null;
+  const text = readRegularFileLimited(path, 512);
+  let after;
+  try { after = lstatSync(path); } catch { return null; }
+  if (after.dev !== before.dev || after.ino !== before.ino) return null;
+  return { dev: before.dev, ino: before.ino, lock: parseJsonBounded(text || "", 16, 2) };
+}
+function unlinkIfSameInode(path: string, expectedDev: number, expectedIno: number): boolean {
+  try {
+    const st = lstatSync(path);
+    if (st.dev !== expectedDev || st.ino !== expectedIno) return false;
+    unlinkSync(path);
+    return true;
+  } catch { return false; }
+}
+function releaseWorkerLock(path: string, expectedPid: number): void {
+  const info = readLockWithStat(path);
+  if (!info || Number(info.lock?.pid) !== expectedPid) return;
+  unlinkIfSameInode(path, info.dev, info.ino);
+}
+// Atomically claims a worker lock without exposing an empty file window: write
+// the JSON claim payload into a private tmp file first, fsync it, then linkSync
+// it into place. Before unlinking a stale lock, verify its dev/ino before and
+// after reading so two racing polls cannot unlink each other's fresh claim.
+export function claimWorkerLock(
+  directory: string,
+  name: string,
+  isAlive: (lock: any, stamp: number) => boolean,
+  clock: () => number = () => Date.now(),
+): { claimed: boolean; stamp: number; release: () => void } {
+  const noop = () => {};
+  if (!/^[A-Za-z0-9_.-]{1,96}$/.test(name) || !ensurePrivateStateDir(directory)) return { claimed: false, stamp: 0, release: noop };
+  const lockPath = join(directory, name);
+  const tmp = join(directory, `.${name}.${process.pid}.${randomUUID()}.tmp`);
+  const stamp = clock();
+  let fd = -1, tmpDev = 0, tmpIno = 0;
+  try {
+    fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const data = Buffer.from(JSON.stringify({ pid: 0, at: stamp }), "utf8");
+    let offset = 0;
+    while (offset < data.byteLength) offset += writeSync(fd, data, offset, data.byteLength - offset);
+    fsyncSync(fd);
+    const st = fstatSync(fd);
+    tmpDev = st.dev; tmpIno = st.ino;
+    closeSync(fd); fd = -1;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        linkSync(tmp, lockPath);
+        return { claimed: true, stamp, release: () => { unlinkIfSameInode(lockPath, tmpDev, tmpIno); } };
+      } catch (error: any) {
+        if (error?.code !== "EEXIST") return { claimed: false, stamp: 0, release: noop };
+        const existing = readLockWithStat(lockPath);
+        if (!existing) continue;
+        if (isAlive(existing.lock, clock())) return { claimed: false, stamp: 0, release: noop };
+        unlinkIfSameInode(lockPath, existing.dev, existing.ino);
+      }
+    }
+    return { claimed: false, stamp: 0, release: noop };
+  } catch { return { claimed: false, stamp: 0, release: noop }; }
+  finally {
+    if (fd >= 0) try { closeSync(fd); } catch {}
+    try { unlinkSync(tmp); } catch {}
+  }
 }
 
 // Runs the jobs one at a time (one local model, one request) and saves after
@@ -1663,41 +1790,44 @@ async function generateTopic(base: string, job: TopicJob): Promise<string> {
 }
 
 async function startTopicWorker(jobs: TopicJob[]): Promise<void> {
-  const lock = parseJsonBounded(readRegularFileLimited(join(STATE_DIR, TOPICS_LOCK), 512) || "", 16, 2);
-  if (topicWorkerAlive(lock, now, processAlive)) return;
+  const claim = claimWorkerLock(STATE_DIR, TOPICS_LOCK, (lock, stamp) => topicWorkerAlive(lock, stamp, processAlive));
+  if (!claim.claimed) return;
   try {
     // Detached with stdout and stderr on /dev/null: the worker outlives this
     // process and must never hold the pipe the shell is reading our frame from.
     const child = Bun.spawn([process.execPath, import.meta.path, "--refine-topics"], { stdin: "pipe", stdout: "ignore", stderr: "ignore", detached: true });
     // Written before the jobs are handed over: the worker cannot start until
     // its stdin closes, so it can never finish ahead of its own lock.
-    writePrivateStateFile(STATE_DIR, TOPICS_LOCK, JSON.stringify({ pid: child.pid, at: now }));
+    writePrivateStateFile(STATE_DIR, TOPICS_LOCK, JSON.stringify({ pid: child.pid, at: Date.now() }));
     child.stdin.write(JSON.stringify(jobs));
     await child.stdin.end();
     child.unref();
-  } catch {}
+  } catch { claim.release(); }
 }
 
 async function topicWorkerMain(): Promise<void> {
-  // Checked again here: the environment this worker inherited is the one that
-  // decides whether prompt text may leave for this Ollama host.
-  if (!topicRefinementAllowed()) return;
-  const jobs = parseTopicJobs(await boundedStream(Bun.stdin.stream(), 128 * 1024) || "");
-  if (!jobs.length) return;
-  const host = process.env.OLLAMA_HOST || "http://127.0.0.1:11434";
-  const base = host.startsWith("http") ? host : "http://" + host;
-  const killer = setTimeout(() => process.exit(0), TOPIC_WORKER_MAX_MS);
+  const unlock = () => releaseWorkerLock(join(STATE_DIR, TOPICS_LOCK), process.pid);
   try {
-    await runTopicJobs(jobs, {
-      generate: job => generateTopic(base, job),
-      load: () => parseTopicCache(readRegularFileLimited(join(STATE_DIR, TOPICS_FILE), 256 * 1024)),
-      save: cache => { try { writePrivateStateFile(STATE_DIR, TOPICS_FILE, JSON.stringify(cache)); } catch {} },
-      clock: () => Date.now(),
-    });
+    // Checked again here: the environment this worker inherited is the one that
+    // decides whether prompt text may leave for this Ollama host.
+    if (!topicRefinementAllowed()) return;
+    const jobs = parseTopicJobs(await boundedStream(Bun.stdin.stream(), 128 * 1024) || "");
+    if (!jobs.length) return;
+    const host = process.env.OLLAMA_HOST || "http://127.0.0.1:11434";
+    const base = host.startsWith("http") ? host : "http://" + host;
+    const killer = setTimeout(() => { unlock(); process.exit(0); }, TOPIC_WORKER_MAX_MS);
+    try {
+      await runTopicJobs(jobs, {
+        generate: job => generateTopic(base, job),
+        load: () => parseTopicCache(readRegularFileLimited(join(STATE_DIR, TOPICS_FILE), 256 * 1024)),
+        save: cache => { try { writePrivateStateFile(STATE_DIR, TOPICS_FILE, JSON.stringify(cache)); } catch {} },
+        clock: () => Date.now(),
+      });
+    } finally {
+      clearTimeout(killer);
+    }
   } finally {
-    clearTimeout(killer);
-    const lock = parseJsonBounded(readRegularFileLimited(join(STATE_DIR, TOPICS_LOCK), 512) || "", 16, 2);
-    if (Number(lock?.pid) === process.pid) try { unlinkSync(join(STATE_DIR, TOPICS_LOCK)); } catch {}
+    unlock();
   }
 }
 
@@ -1705,7 +1835,7 @@ async function refineSessionTopics(sessions: any[], recentEntries: any[], ollama
   const model = topicRefinementAllowed() ? String((ollama.loaded || [])[0]?.name || "") : "";
   if (!model) return;
   const cache = parseTopicCache(readRegularFileLimited(join(STATE_DIR, TOPICS_FILE), 256 * 1024));
-  const jobs = planTopicJobs(sessions, recentEntries, cache, model, now);
+  const jobs = planTopicJobs(sessions, recentEntries, cache, model, Date.now());
   if (jobs.length) await startTopicWorker(jobs);
 }
 
@@ -1716,7 +1846,7 @@ export function inferSessionIdsFromRecent(sessions: any[], recentEntries: any[])
   for (const session of sessions) {
     const key = `${session.provider}\0${session.cwd}`;
     liveByKey.set(key, (liveByKey.get(key) || 0) + 1);
-    for (const id of session.sessionIds || []) { const clean = cleanSessionId(id); if (clean) owned.add(`${session.provider}\0${clean}`); }
+    for (const id of session.sessionIds || []) { const clean = cleanProviderSessionId(session.provider, id); if (clean) owned.add(`${session.provider}\0${clean}`); }
     if ((session.sessionIds || []).length || !session.cwd || session.cwd === "/") continue;
     const group = unresolvedByKey.get(key) || [];
     group.push(session);
@@ -1734,13 +1864,14 @@ export function inferSessionIdsFromRecent(sessions: any[], recentEntries: any[])
     const startedAt = Number(session.startedAt || 0);
     let candidate: any = null;
     for (const entry of recentEntries) {
-      if (`${entry.provider}\0${entry.project}` !== key || !cleanSessionId(entry.session)) continue;
-      if (owned.has(`${entry.provider}\0${cleanSessionId(entry.session)}`)) continue;
+      const entryId = cleanProviderSessionId(entry.provider, entry.session);
+      if (`${entry.provider}\0${entry.project}` !== key || !entryId) continue;
+      if (owned.has(`${entry.provider}\0${entryId}`)) continue;
       const ts = Number(entry.ts || 0);
       if (ts < startedAt - 5000 || ts > startedAt + 30 * 60_000) continue;
       if (!candidate || ts < Number(candidate.ts || 0)) candidate = entry;
     }
-    const id = cleanSessionId(candidate?.session);
+    const id = cleanProviderSessionId(session.provider, candidate?.session);
     if (!id) continue;
     session.session = id;
     session.sessionIds = [id];
@@ -1899,42 +2030,29 @@ export async function refreshGitRepo(cwd: string, previous: GitEntry | undefined
   };
 }
 
-// Claimed with O_EXCL so two polls landing in the same instant (the wallpaper
-// and the overlay each run a collector) cannot both start a worker: the loser
-// finds the claim and leaves. A claim with pid 0 is a worker still being
-// started (gitWorkerAlive treats it as alive for a few seconds).
-function claimGitWorker(): boolean {
-  if (!ensurePrivateStateDir(STATE_DIR)) return false;
-  const path = join(STATE_DIR, GIT_LOCK);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      try { writeSync(fd, JSON.stringify({ pid: 0, at: now })); } finally { closeSync(fd); }
-      return true;
-    } catch (error: any) {
-      if (error?.code !== "EEXIST") return false;
-      const lock = parseJsonBounded(readRegularFileLimited(path, 512) || "", 16, 2);
-      if (gitWorkerAlive(lock, now, processAlive)) return false;
-      try { unlinkSync(path); } catch { return false; }
-    }
-  }
-  return false;
+// Claimed atomically via linkSync from a populated private tmp file so two
+// polls landing in the same instant (wallpaper + overlay) cannot both start a
+// worker or see a zero-byte lock. A claim with pid 0 is a worker still being
+// started (gitWorkerAlive treats it as alive for GIT_CLAIM_GRACE_MS).
+function claimGitWorker() {
+  return claimWorkerLock(STATE_DIR, GIT_LOCK, (lock, stamp) => gitWorkerAlive(lock, stamp, processAlive));
 }
 async function startGitWorker(wanted: string[]): Promise<void> {
   // INFOMARCHY_SKIP_GIT_REFRESH=1 never starts the worker (the same kind of switch
   // as INFOMARCHY_SKIP_GITHUB). Fixture runs of this collector still see every
   // real agent on the machine, and must not go and run git in their checkouts.
   if (process.env.INFOMARCHY_SKIP_GIT_REFRESH === "1") return;
-  if (!claimGitWorker()) return;
+  const claim = claimGitWorker();
+  if (!claim.claimed) return;
   try {
     // Detached with stdout and stderr on /dev/null, like the topic worker: it
     // outlives this poll and must never hold the pipe the shell reads from.
     const child = Bun.spawn([process.execPath, import.meta.path, "--refresh-git"], { stdin: "pipe", stdout: "ignore", stderr: "ignore", detached: true });
-    writePrivateStateFile(STATE_DIR, GIT_LOCK, JSON.stringify({ pid: child.pid, at: now }));
+    writePrivateStateFile(STATE_DIR, GIT_LOCK, JSON.stringify({ pid: child.pid, at: Date.now() }));
     child.stdin.write(JSON.stringify(wanted));
     await child.stdin.end();
     child.unref();
-  } catch { try { unlinkSync(join(STATE_DIR, GIT_LOCK)); } catch {} }
+  } catch { claim.release(); }
 }
 
 // The worker: one process, bounded lifetime, saves after every repository so a
@@ -1970,10 +2088,7 @@ export async function runGitRefresh(wanted: string[], io: {
 async function gitWorkerMain(): Promise<void> {
   const wanted = parseGitWant(await boundedStream(Bun.stdin.stream(), 64 * 1024));
   const began = Date.now();
-  const unlock = () => {
-    const lock = parseJsonBounded(readRegularFileLimited(join(STATE_DIR, GIT_LOCK), 512) || "", 16, 2);
-    if (Number(lock?.pid) === process.pid) try { unlinkSync(join(STATE_DIR, GIT_LOCK)); } catch {}
-  };
+  const unlock = () => releaseWorkerLock(join(STATE_DIR, GIT_LOCK), process.pid);
   // The hard stop, for a git stuck past its own timeout. It frees the lock first
   // so the next poll can start a fresh worker at once.
   const killer = setTimeout(() => { unlock(); process.exit(0); }, GIT_WORKER_MAX_MS);
@@ -2183,7 +2298,44 @@ async function tmuxState(winByPid: Map<number, any>, pids: number[]): Promise<{ 
   return { panes, windows };
 }
 
-async function liveSessions(pids: number[]) {
+export const MAX_GIT_CWDS_PER_TICK = 64;
+export const MAX_CI_REPOS_PER_TICK = 24;
+export function collectSessionCwds(sessions: Array<{ _cwd?: string; startedAt?: number }>, limit = MAX_GIT_CWDS_PER_TICK): string[] {
+  const ordered = sessions.slice().sort((a, b) => Number(b.startedAt || 0) - Number(a.startedAt || 0));
+  const seen = new Set<string>();
+  for (const session of ordered) {
+    const dir = session._cwd || "";
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    if (seen.size >= limit) break;
+  }
+  return [...seen];
+}
+export function applyBackgroundHosts(
+  hosts: SessionHost[],
+  options: { registered?: ClaudeAgent; isCursorWorker?: boolean },
+): SessionHost[] {
+  if (options.registered?.kind === "background") {
+    const existing = hosts.find(host => host.kind === "background");
+    if (existing) { existing.label = "background · claude daemon"; existing.attachId = options.registered.jobId; }
+    else hosts.push({ kind: "background", label: "background · claude daemon", attachId: options.registered.jobId });
+  }
+  if (options.isCursorWorker && !hosts.some(host => host.kind === "background")) {
+    hosts.push({ kind: "background", label: "background · cursor worker" });
+  }
+  // A daemon-hosted or worker session has no terminal: it was reparented to
+  // systemd or launched by an IDE and the multiplexer ids still in its
+  // environment belong to whoever launched it. Keep the background host and
+  // drop borrowed orca/herdr/boomux hosts before resolving client windows.
+  if (hosts.some(host => host.kind === "background")) {
+    for (let i = hosts.length - 1; i >= 0; i--)
+      if (hosts[i].kind === "orca" || hosts[i].kind === "herdr" || hosts[i].kind === "boomux") hosts.splice(i, 1);
+  }
+  return hosts;
+}
+
+async function liveSessions(pids: number[], options: { light?: boolean } = {}) {
+  const light = !!options.light;
   let clients: any[] = [];
   try { clients = parseJsonBounded(await run(["hyprctl", "clients", "-j"], 1000), 50_000, 16) || []; } catch {}
   // Shape-check every client: a null entry, a non-integer pid or a non-string
@@ -2196,21 +2348,25 @@ async function liveSessions(pids: number[]) {
   // is in hand. The only real busy signal on this desk: every other provider
   // is inferred from a terminal title or a systemd inhibitor.
   const cursorBusyByPid = new Map<number, boolean>();
-  const [gpuByPid, tmux, claudeRegistry] = await Promise.all([gpuMemoryByPid(), tmuxState(winByPid, pids), claudeAgents()]);
+  const [gpuByPid, tmux, claudeRegistry] = await Promise.all([
+    light ? Promise.resolve(new Map<number, number>()) : gpuMemoryByPid(),
+    tmuxState(winByPid, pids),
+    claudeAgents(),
+  ]);
   const leases = hermesLeases();
   const hermesByPid = hermesSessionByPid(leases);
   const hermesTurns = hermesTurnPids(leases);
   const gatewayChats = hermesGatewayChats();
   const herdrClients = herdrState(winByPid);
   const boomuxClients = boomuxState(winByPid);
+  const isAgentProc = (procPid: number, procCmd: string[]) => agentProviderOf(procPid, procCmd, hermesByPid, gatewayChats.length > 0);
   for (const pid of pids) {
     const cmd = cmdByPid.get(pid) || [];
-    const prov = providerOf(cmd) || hermesLeaseProvider(cmd, pid, hermesByPid)
-      || (gatewayChats.length && hermesIsGateway(cmd) ? "hermes" : null); if (!prov) continue;
+    const prov = isAgentProc(pid, cmd); if (!prov) continue;
     const p = info(pid); if (!p) continue;
     // skip children of an already-reported agent process (subagents, helpers)
     let anc = info(p.ppid), child = false;
-    while (anc && anc.pid > 1) { if (providerOf(anc.cmd)) { child = true; break; } anc = info(anc.ppid); }
+    while (anc && anc.pid > 1) { if (isAgentProc(anc.pid, anc.cmd)) { child = true; break; } anc = info(anc.ppid); }
     if (child) continue;
     // Direct terminals share ancestry with the agent. Multiplexer servers do
     // not, so tmux is resolved through its pane and attached client below.
@@ -2226,17 +2382,9 @@ async function liveSessions(pids: number[]) {
         break;
       }
     }
-    // A daemon-hosted session has no terminal: it was reparented to systemd
-    // and the multiplexer ids still in its environment belong to whoever
-    // launched it, which is usually the interactive agent in the same repo.
-    // Measured 2026-09-30: a background session and the interactive one beside
-    // it both claimed Herdr pane w3T:p1, so the desk showed what looked like a
-    // duplicate card whose click jumped to the OTHER session. Keep the
-    // background host, which knows how to attach, and drop the borrowed ones.
-    if (hosts.some(host => host.kind === "background")) {
-      for (let i = hosts.length - 1; i >= 0; i--)
-        if (hosts[i].kind === "orca" || hosts[i].kind === "herdr" || hosts[i].kind === "boomux") hosts.splice(i, 1);
-    }
+    const registered = prov === "claude" ? claudeRegistry.get(p.pid) : undefined;
+    const isCursorWorker = prov === "cursor" && cursorIsWorker(p.cmd, environ);
+    applyBackgroundHosts(hosts, { registered, isCursorWorker });
     const tmuxHost = hosts.find(host => host.kind === "tmux");
     const tmuxSocket = tmuxSocketFromEnvironment(environ);
     const pane = tmuxPaneForAncestors(processAncestors(p.pid), tmux.panes, tmuxHost?.paneId || "", tmuxSocket);
@@ -2279,7 +2427,6 @@ async function liveSessions(pids: number[]) {
     const sessionIds = processSessionIds(p.pid, prov, p.cmd);
     // Claude's own registry wins over heuristics: exact id, display name, and
     // whether this is a background session we can `claude attach` to.
-    const registered = prov === "claude" ? claudeRegistry.get(p.pid) : undefined;
     let sessionName = "";
     let registryBusy: boolean | null = null;
     let registryBlocked = false;
@@ -2288,19 +2435,13 @@ async function liveSessions(pids: number[]) {
       sessionName = registered.name;
       if (registered.status === "busy") registryBusy = true; else if (registered.status === "idle") registryBusy = false;
       registryBlocked = registered.state === "blocked";
-      if (registered.kind === "background") {
-        const existing = hosts.find(host => host.kind === "background");
-        if (existing) { existing.label = "background · claude daemon"; existing.attachId = registered.jobId; }
-        else hosts.push({ kind: "background", label: "background · claude daemon", attachId: registered.jobId });
-      }
     }
     // The IDE's worker is driven from the Cursor window, never from a terminal,
     // so it is unattended in exactly the sense Claude's --bg sessions are:
     // dimmed, and stale once it has been idle for hours. Its live chat comes
     // from the newest transcript under its own working directory, which is
     // exact — Cursor records it as the file's mtime.
-    if (prov === "cursor" && cursorIsWorker(p.cmd, environ)) {
-      hosts.push({ kind: "background", label: "background · cursor worker" });
+    if (isCursorWorker) {
       const chat = cursorCurrentChat(process.env.CURSOR_HOME || join(HOME, ".cursor"), p.cwd);
       if (chat.session && !sessionIds.includes(chat.session)) sessionIds.unshift(chat.session);
       if (chat.path) cursorBusyByPid.set(p.pid, cursorTranscriptBusy(readHistoryTail(chat.path)));
@@ -2366,40 +2507,37 @@ async function liveSessions(pids: number[]) {
     if (!s.busy && s.window && titleLooksBusy(s.window.title) && s.provider === "grok")
       s.window = { ...s.window, title: "" };
   }
-  // A poll serves the git cache and never runs git (see git-cache.ts). Bound the
-  // fan-out: sessions beyond the cap simply show no repo state rather than
-  // costing a cache lookup and a CI check each.
-  const MAX_REPOS_PER_TICK = 24;
-  const cwds: string[] = [];
-  for (const session of sessions) {
-    if (!session._cwd || cwds.includes(session._cwd)) continue;
-    if (cwds.length >= MAX_REPOS_PER_TICK) break;
-    cwds.push(session._cwd);
-  }
+  // Sort newest-first BEFORE collecting cwds so the newest active sessions get
+  // priority for git refresh (up to 64, matching parseGitWant) and CI fan-out
+  // (capped at 24), instead of lowest /proc PIDs starving newer sessions.
+  sessions.sort((a, b) => b.startedAt - a.startedAt);
+  const cwds = collectSessionCwds(sessions, MAX_GIT_CWDS_PER_TICK);
   const gitCache = loadGitCache();
-  const wantedGit = planGitRefresh(cwds, gitCache, now);
-  if (wantedGit.length) await startGitWorker(wantedGit);
-  const ciByCwd = new Map(cwds.map(cwd => [cwd, githubCiState(cwd, gitCache.repos[cwd]?.origin)] as const));
+  if (!light) {
+    const wantedGit = planGitRefresh(cwds, gitCache, Date.now());
+    if (wantedGit.length) await startGitWorker(wantedGit);
+  }
+  const ciByCwd = light
+    ? new Map<string, Promise<any>>()
+    : new Map(cwds.slice(0, MAX_CI_REPOS_PER_TICK).map(cwd => [cwd, githubCiState(cwd, gitCache.repos[cwd]?.origin)] as const));
   await Promise.all(sessions.map(async session => {
-    const entry = session._cwd && ciByCwd.has(session._cwd) ? gitCache.repos[session._cwd] : null;
-    const repo = session._cwd && ciByCwd.has(session._cwd)
-      ? { root: entry?.root || "", state: entry?.state || null, changes: entry?.changes || null, remoteName: entry?.remoteName || "", ci: await ciByCwd.get(session._cwd) }
-      : null;
-    session.repoRoot = repo?.root ? shortPath(repo.root) : "";
+    const entry = session._cwd ? gitCache.repos[session._cwd] || null : null;
+    const ci = session._cwd && ciByCwd.has(session._cwd) ? await ciByCwd.get(session._cwd) : null;
+    session.repoRoot = entry?.root ? shortPath(entry.root) : "";
     // An agent working in ~/.no-mistakes/worktrees/<hash>/<ULID> was labelled
     // with the ULID, which names nothing. Prefer the repo the worktree came
     // from and keep the id as detail, so the card says what the work is about
     // and the inspector can still say exactly which worktree it is.
     if (opaqueProjectName(session.project)) {
-      const resolved = repo?.remoteName || (repo?.root ? basename(repo.root) : "");
+      const resolved = entry?.remoteName || (entry?.root ? basename(entry.root) : "");
       if (resolved && !opaqueProjectName(resolved)) {
         session.worktreeId = session.project;
         session.project = resolved;
       }
     }
-    session.git = repo?.state || null;
-    session.changes = repo?.changes || null;
-    session.ci = repo?.ci || null;
+    session.git = entry?.state || null;
+    session.changes = entry?.changes || null;
+    session.ci = ci;
     // Title words like "permission" or "failed" describe the TASK while the
     // agent is still working. Only an idle agent can be blocked/waiting/done.
     let signal = session.busy ? null : attentionSignal(session.window?.title, session.git?.conflicts || 0);
@@ -2413,7 +2551,6 @@ async function liveSessions(pids: number[]) {
     session.attentionDetail = signal?.detail || "";
     delete session._cwd; delete session._registryBusy; delete session._registryBlocked;
   }));
-  sessions.sort((a, b) => b.startedAt - a.startedAt);
   return sessions;
 }
 
@@ -2452,7 +2589,7 @@ export function redactCredentialsFull(value: unknown): string {
     .replace(/\b(api[_ -]?key|access[_ -]?token|auth[_ -]?token|token|password|passwd|secret)\b(\s*(?:is|=|:)\s*)(?:"[^"]+"|'[^']+'|[^\s"']+)/gi, "$1$2[redacted]");
 }
 export function safePrompt(value: unknown): string {
-  return redactCredentials(value).slice(0, 140);
+  return redactCredentials(value).replace(TOPIC_CONTROL_CHARS, "").slice(0, 140);
 }
 function heatmapInit() {
   // 7 days x 24 hours, local time, oldest first; each cell {total, byProvider}
@@ -2557,7 +2694,7 @@ function codexHistory() {
     try {
       const e = parseJsonBounded(l, 2048, 12);
       const updatedAt = e ? Date.parse(uiString(e.updated_at, 64)) : NaN;
-      if (e && Number.isFinite(updatedAt)) threads.push({ id: cleanSessionId(e.id), name: uiString(e.thread_name, 120), updatedAt });
+      if (e && Number.isFinite(updatedAt)) threads.push({ id: cleanSessionId(e.id), name: uiString(redactCredentials(e.thread_name), 120), updatedAt });
     } catch {}
   }
   // session_index.jsonl is append-only: a renamed thread gets a second line
@@ -2584,33 +2721,41 @@ function kimiHistory() {
     } catch {}
   }
   let prompts = 0;
-  outer: for (const wd of ls(join(base, "sessions")).slice(0, MAX_COLLECTION_ITEMS)) {
+  const candidates: Array<{ wire: string; session: string; mtimeMs: number }> = [];
+  for (const wd of ls(join(base, "sessions")).slice(0, MAX_COLLECTION_ITEMS)) {
     const wdFull = join(base, "sessions", wd);
     try { const st = lstatSync(wdFull); if (st.isSymbolicLink() || !st.isDirectory()) continue; } catch { continue; }
     for (const sid of ls(wdFull).slice(0, MAX_COLLECTION_ITEMS)) {
-      const wire = join(wdFull, sid, "agents", "main", "wire.jsonl");
-      try { const st = lstatSync(wire); if (st.isSymbolicLink() || !st.isFile()) continue; } catch { continue; }
-      const session = cleanSessionId(sid);
-      const txt = readHistoryTail(wire) || "";
-      for (const l of txt.split("\n").filter(Boolean)) {
-        if (!l.includes('"context.append_message"') || !l.includes('"role":"user"')) continue;
-        try {
-          const e = parseJsonBounded(l, 8192, 12);
-          const ts = Number(e?.time);
-          if (!Number.isFinite(ts) || ts <= 0) continue;
-          prompts++;
-          bump(ts, "kimi"); cnt("kimi", ts);
-          if (!plausibleTimestamp(ts)) continue;
-          const parts = e?.message?.content;
-          const raw = Array.isArray(parts) ? parts.find((p: any) => p && p.type === "text")?.text : "";
-          const text = uiString(raw, 4096).trim();
-          // Reminders/cron envelopes arrive as synthetic user messages; slash
-          // commands are UI actions, not prompts.
-          if (!text || text.startsWith("<") || text.startsWith("/")) continue;
-          recent.push({ provider: "kimi", ts, project: workDirBySession.get(session) || "", text: safePrompt(text), session });
-        } catch {}
-      }
-      if (prompts >= MAX_COLLECTION_ITEMS) break outer;
+      const sidFull = join(wdFull, sid);
+      try { const st = lstatSync(sidFull); if (st.isSymbolicLink() || !st.isDirectory()) continue; } catch { continue; }
+      const wire = join(sidFull, "agents", "main", "wire.jsonl");
+      try {
+        const st = lstatSync(wire);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        candidates.push({ wire, session: cleanSessionId(sid), mtimeMs: st.mtimeMs });
+      } catch { continue; }
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const { wire, session } of candidates.slice(0, MAX_COLLECTION_ITEMS)) {
+    const txt = readHistoryTail(wire) || "";
+    for (const l of txt.split("\n").filter(Boolean)) {
+      if (!l.includes('"context.append_message"') || !l.includes('"role":"user"')) continue;
+      try {
+        const e = parseJsonBounded(l, 8192, 12);
+        const ts = Number(e?.time);
+        if (!Number.isFinite(ts) || ts <= 0) continue;
+        const parts = e?.message?.content;
+        const raw = typeof parts === "string" ? parts : Array.isArray(parts) ? parts.find((p: any) => p && p.type === "text")?.text : "";
+        const text = uiString(raw, 4096).trim();
+        // Reminders/cron envelopes arrive as synthetic user messages; slash
+        // commands are UI actions, not prompts. Filter before counting.
+        if (!text || text.startsWith("<") || text.startsWith("/")) continue;
+        prompts++;
+        bump(ts, "kimi"); cnt("kimi", ts);
+        if (!plausibleTimestamp(ts)) continue;
+        recent.push({ provider: "kimi", ts, project: workDirBySession.get(session) || "", text: safePrompt(text), session });
+      } catch {}
     }
   }
   return { present: true, prompts };
@@ -2871,7 +3016,7 @@ function hermesHistory() {
     const sessionIds = new Set<string>();
     for (const row of rows) {
       const ts = hermesTimestampMs(row.ts);
-      const session = cleanSessionId(row.session);
+      const session = cleanProviderSessionId("hermes", row.session);
       const text = safePrompt(row.text || "");
       if (!ts || !text) continue;
       prompts++;
@@ -3206,18 +3351,26 @@ function museHistory(root = join(process.env.XDG_DATA_HOME || join(HOME, ".local
   return { present: true, prompts, sessions: sessionIds.size };
 }
 
+export function sqliteFileIdentity(path: string): string {
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile()) return "";
+    let wal = "";
+    try {
+      const walStat = lstatSync(path + "-wal");
+      if (walStat.isFile()) wal = `|${walStat.size}:${Math.round(walStat.mtimeMs)}`;
+    } catch {}
+    return `${stat.size}:${Math.round(stat.mtimeMs)}${wal}`;
+  } catch { return ""; }
+}
 function opencodeHistory() {
   const dataRoot = process.env.XDG_DATA_HOME || join(HOME, ".local/share");
   const path = join(dataRoot, "opencode/opencode.db");
   // Every other history reader opens with O_NOFOLLOW; a symlinked database
   // would let any SQLite file masquerade as prompt history, and a FIFO would
   // block the native open.
-  let identity = "";
-  try {
-    const stat = lstatSync(path);
-    if (!stat.isFile()) return { present: false };
-    identity = `${stat.size}:${Math.round(stat.mtimeMs)}`;
-  } catch { return { present: false }; }
+  const identity = sqliteFileIdentity(path);
+  if (!identity) return { present: false };
   let db: Database | null = null;
   try {
     db = new Database(path, { readonly: true });
@@ -3252,6 +3405,10 @@ function opencodeHistory() {
         FROM message WHERE json_valid(data) AND json_extract(data, '$.role') = 'user'
     `).get() as any) };
     currentOpencodeTotals = { identity, prompts: Number(totals.prompts) || 0, sessions: Number(totals.sessions) || 0 };
+    if (currentOpencodeTotals.prompts > 0) {
+      const c = counts.opencode ||= { today: 0, week: 0, total: 0 };
+      c.total = Math.max(c.total, currentOpencodeTotals.prompts);
+    }
     const sessions = new Set<string>();
     let prompts = 0;
     for (const row of rows) {
@@ -3338,7 +3495,13 @@ export function loadPricing(path = join(import.meta.dir, "pricing.json")): Recor
 export function rateForModel(model: unknown, table = loadPricing()): Rate | null {
   const name = String(model || "").trim();
   if (!name) return null;
-  for (const key of [name, `anthropic/${name}`, `openai/${name}`, `gemini/${name}`, `xai/${name}`]) if (table[key]) return table[key];
+  const candidates = [name, `anthropic/${name}`, `openai/${name}`, `gemini/${name}`, `xai/${name}`];
+  const slash = name.indexOf("/");
+  if (slash >= 0) {
+    const bare = name.slice(slash + 1);
+    if (bare) candidates.push(bare, `anthropic/${bare}`, `openai/${bare}`, `gemini/${bare}`, `xai/${bare}`);
+  }
+  for (const key of candidates) if (table[key]) return table[key];
   return null;
 }
 export type TokenUsage = { inputTokens: number; outputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number };
@@ -3349,14 +3512,13 @@ export function tokenUsageOf(value: any): TokenUsage {
 }
 export function estimateValue(usage: TokenUsage, rate: Rate | null): number | null {
   if (!rate) return null;
-  const context = usage.inputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens;
-  const suffix = context > 200_000 && rate.input_cost_per_token_above_200k_tokens !== undefined ? "_above_200k_tokens" : "";
-  const cost = (key: string) => rate[key + suffix] ?? rate[key];
+  // Usage passed here is a cumulative aggregate across many turns, not one
+  // request's context window, so per-request >200k surcharges do not apply.
   const parts: Array<[number, number | undefined]> = [
-    [usage.inputTokens, cost("input_cost_per_token")],
-    [usage.outputTokens, cost("output_cost_per_token")],
-    [usage.cacheReadInputTokens, cost("cache_read_input_token_cost")],
-    [usage.cacheCreationInputTokens, cost("cache_creation_input_token_cost")],
+    [usage.inputTokens, rate.input_cost_per_token],
+    [usage.outputTokens, rate.output_cost_per_token],
+    [usage.cacheReadInputTokens, rate.cache_read_input_token_cost],
+    [usage.cacheCreationInputTokens, rate.cache_creation_input_token_cost],
   ];
   // A model priced for input but not for a cache field it actually used is not priced.
   if (parts.some(([count, price]) => count > 0 && typeof price !== "number")) return null;
@@ -3378,13 +3540,21 @@ export function valueSummary(byModel: Record<string, any>, table = loadPricing()
   }
   return { value: priced ? value : null, pricedTokens, totalTokens, unpriced: unpriced.slice(0, 8), totals };
 }
-// todayTokensByModel is {model: totalTokens} with no input/output split, so
-// today's value is estimated at each model's blended lifetime rate ($/token
-// over everything it has processed). Models without a lifetime record or a
-// price are skipped, never guessed.
+// When todayByModel supplies a 4-field TokenUsage object for a model, price
+// today's exact token split directly via estimateValue(). Otherwise (scalar
+// token count, e.g. Omarchy caches), estimate at the model's blended lifetime
+// rate ($/token over everything it has processed).
 export function todayValueEstimate(todayByModel: Record<string, any>, lifetimeByModel: Record<string, any>, table = loadPricing()): number | null {
   let value = 0, priced = false;
   for (const [model, raw] of Object.entries(todayByModel || {}).slice(0, 64)) {
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const todayUsage = tokenUsageOf(raw);
+      if (tokenTotal(todayUsage) <= 0) continue;
+      const estimate = estimateValue(todayUsage, rateForModel(model, table));
+      if (estimate === null) continue;
+      value += estimate; priced = true;
+      continue;
+    }
     const todayTokens = Number(raw);
     if (!Number.isFinite(todayTokens) || todayTokens <= 0) continue;
     const lifetime = tokenUsageOf(lifetimeByModel?.[model]);
@@ -3474,14 +3644,14 @@ export function opencodeUsageFromRows(rows: any[], stamp = now): any | null {
   if (!Array.isArray(rows) || !rows.length) return null;
   const dayStart = new Date(stamp); dayStart.setHours(0, 0, 0, 0);
   const todayFrom = dayStart.getTime();
-  const modelUsage: Record<string, any> = {}, modelSessions: Record<string, Set<string>> = {};
+  const modelUsage: Record<string, any> = {}, todayModelUsage: Record<string, TokenUsage> = {}, modelSessions: Record<string, Set<string>> = {};
   const todayTokensByModel: Record<string, number> = {}, byDay = new Map<string, number>();
   const sessions = new Set<string>(), todaySessions = new Set<string>(), days = new Set<string>();
   let todayPrompts = 0, totalPrompts = 0, todayTotalTokens = 0;
   for (const row of rows) {
     const provider = uiString(row?.provider, 48), model = uiString(row?.model, 48);
     const ts = Number(row?.ts || 0);
-    if (!provider || !model || !Number.isFinite(ts) || ts <= 0) continue;
+    if (!provider || !model || !plausibleTimestamp(ts, stamp)) continue;
     const key = provider === model ? model : `${provider}/${model}`;
     const input = count(row?.input), output = count(row?.output);
     const reasoning = count(row?.reasoning), cacheRead = count(row?.cacheRead), cacheWrite = count(row?.cacheWrite);
@@ -3498,6 +3668,9 @@ export function opencodeUsageFromRows(rows: any[], stamp = now): any | null {
     if (ts >= todayFrom) {
       todayPrompts++; todayTotalTokens += burn;
       todayTokensByModel[key] = (todayTokensByModel[key] || 0) + burn;
+      const todayEntry = todayModelUsage[key] || (todayModelUsage[key] = { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
+      todayEntry.inputTokens += input; todayEntry.outputTokens += output + reasoning;
+      todayEntry.cacheReadInputTokens += cacheRead; todayEntry.cacheCreationInputTokens += cacheWrite;
       if (session) todaySessions.add(session);
     }
   }
@@ -3510,7 +3683,7 @@ export function opencodeUsageFromRows(rows: any[], stamp = now): any | null {
     // draw. The per-model breakdown is the truthful equivalent.
     limits: [],
     updatedAt: stamp,
-    todayPrompts, todaySessions: todaySessions.size, todayTotalTokens, todayTokensByModel,
+    todayPrompts, todaySessions: todaySessions.size, todayTotalTokens, todayTokensByModel, todayModelUsage,
     totalPrompts, totalSessions: sessions.size, activeDays: activeDates.length, activeDates: activeDates.slice(-31),
     modelUsage,
     modelSessions: Object.fromEntries(Object.entries(modelSessions).map(([k, v]) => [k, v.size])),
@@ -3559,7 +3732,11 @@ export function normalizeUsage(j: any, stamp = now): any {
       ? Object.fromEntries(Object.entries(day).slice(0, 8).map(([k, v]) => [uiString(k, 32), typeof v === "string" ? uiString(v, 32) : count(v)]))
       : count(day));
   const lifetime = valueSummary(j.modelUsage && typeof j.modelUsage === "object" ? j.modelUsage : {});
-  const todayValue = todayValueEstimate(j.todayTokensByModel && typeof j.todayTokensByModel === "object" ? j.todayTokensByModel : {}, j.modelUsage && typeof j.modelUsage === "object" ? j.modelUsage : {});
+  const rawTodayTokens = j.todayTokensByModel && typeof j.todayTokensByModel === "object" && !Array.isArray(j.todayTokensByModel) ? j.todayTokensByModel : {};
+  const rawTodayUsage = j.todayModelUsage && typeof j.todayModelUsage === "object" && !Array.isArray(j.todayModelUsage) ? j.todayModelUsage : null;
+  const todaySource: Record<string, any> = { ...rawTodayTokens };
+  if (rawTodayUsage) for (const [k, v] of Object.entries(rawTodayUsage)) todaySource[k] = v;
+  const todayValue = todayValueEstimate(todaySource, j.modelUsage && typeof j.modelUsage === "object" ? j.modelUsage : {});
   const dayKeys = heatDays.map(localDayKey);
   const usageStatusText = uiString(j.usageStatusText, 160);
   // Omarchy's collector seeds authHelpText with "Run `claude auth login`…"
@@ -3691,7 +3868,7 @@ async function fetchGrokBilling(): Promise<any | null> {
 export const GROK_BILLING_FORCE_FLOOR_MS = 10_000;
 export function grokBillingRefreshDue(existing: any, stamp: number, force = false): boolean {
   const attemptedAt = Number(existing && existing.attemptedAt || existing && existing.fetchedAt || 0);
-  if (attemptedAt && stamp - attemptedAt < (force ? GROK_BILLING_FORCE_FLOOR_MS : GROK_BILLING_REFRESH_MS)) return false;
+  if (attemptedAt > 0 && stamp >= attemptedAt && stamp - attemptedAt < (force ? GROK_BILLING_FORCE_FLOOR_MS : GROK_BILLING_REFRESH_MS)) return false;
   return true;
 }
 // flock operates on the inherited stdin descriptor's open-file description.
@@ -3880,9 +4057,10 @@ export function grokTurnFromUpdate(value: any, sessionId: string, stamp = now): 
 export type GrokFileEntry = {
   ino: number; offset: number; skip: boolean; turns: number; ids: string[];
   lifetime: Record<string, TokenUsage>; days: Record<string, Record<string, number>>;
+  dayUsage?: Record<string, Record<string, TokenUsage>>;
 };
 export function emptyGrokFileEntry(ino = 0): GrokFileEntry {
-  return { ino, offset: 0, skip: false, turns: 0, ids: [], lifetime: {}, days: {} };
+  return { ino, offset: 0, skip: false, turns: 0, ids: [], lifetime: {}, days: {}, dayUsage: {} };
 }
 function emptyTokenUsage(): TokenUsage {
   return { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 };
@@ -3905,6 +4083,8 @@ function addGrokTurn(entry: GrokFileEntry, turn: GrokTurn, seen: Set<string>, ke
     if (!keepDays.has(day)) continue;
     const models = entry.days[day] ||= {};
     models[model] = (models[model] || 0) + tokenBurn(usage);
+    const usageModels = (entry.dayUsage ||= {})[day] ||= {};
+    addTokenUsage(usageModels[model] ||= emptyTokenUsage(), usage);
   }
 }
 // Folds the complete lines of a chunk read at entry.offset and returns the
@@ -3984,7 +4164,15 @@ export function grokEntryFromPrev(raw: any): GrokFileEntry | null {
   const days = Object.entries(raw.days);
   if (days.length > 62 || !days.every(([day, models]) => /^\d{4}-\d{2}-\d{2}$/.test(day)
     && grokModelMap(models, burn => Number.isFinite(burn) && burn >= 0))) return null;
-  return { ino: raw.ino, offset: raw.offset, skip: raw.skip, turns: raw.turns, ids, lifetime: raw.lifetime, days: raw.days };
+  let dayUsage: Record<string, Record<string, TokenUsage>> = {};
+  if (raw.dayUsage !== undefined) {
+    if (!raw.dayUsage || typeof raw.dayUsage !== "object" || Array.isArray(raw.dayUsage)) return null;
+    const usageDays = Object.entries(raw.dayUsage);
+    if (usageDays.length > 62 || !usageDays.every(([day, models]) => /^\d{4}-\d{2}-\d{2}$/.test(day)
+      && grokModelMap(models, item => grokUsageNumbers(item, TOKEN_USAGE_KEYS)))) return null;
+    dayUsage = raw.dayUsage;
+  }
+  return { ino: raw.ino, offset: raw.offset, skip: raw.skip, turns: raw.turns, ids, lifetime: raw.lifetime, days: raw.days, dayUsage };
 }
 function grokUsageFilesFromPrev(raw: any): Map<string, GrokFileEntry> {
   const out = new Map<string, GrokFileEntry>();
@@ -4009,9 +4197,21 @@ export function grokUsageFilesForPrev(files: Array<[string, GrokFileEntry]>, day
       days[day] = models;
       size += 1 + Object.keys(models).length;
     }
+    const dayUsage: Record<string, Record<string, TokenUsage>> = {};
+    for (const [day, models] of Object.entries(entry.dayUsage || {})) {
+      if (!keepDays.has(day)) continue;
+      dayUsage[day] = models;
+      size += 1 + Object.keys(models).length * 5;
+    }
+    const hasDayUsage = Object.keys(dayUsage).length > 0;
+    if (hasDayUsage) size += 1;
     if (nodes + size > MAX_GROK_PREV_NODES) break;
     nodes += size;
-    out[path] = { ino: entry.ino, offset: entry.offset, skip: entry.skip, turns: entry.turns, ids: entry.ids.join(","), lifetime: entry.lifetime, days };
+    out[path] = {
+      ino: entry.ino, offset: entry.offset, skip: entry.skip, turns: entry.turns,
+      ids: entry.ids.join(","), lifetime: entry.lifetime, days,
+      ...(hasDayUsage ? { dayUsage } : {}),
+    };
   }
   return { v: GROK_USAGE_VERSION, files: out };
 }
@@ -4019,6 +4219,7 @@ function localUsageRecord(fields: {
   name: string; todayPrompts: number; todaySessions: number; todayTotalTokens: number;
   totalPrompts: number; totalSessions: number;
   modelUsage: Record<string, TokenUsage>; todayTokensByModel: Record<string, number>;
+  todayModelUsage?: Record<string, TokenUsage>;
   recentDays: Array<{ date: string; messageCount: number }>;
 }): any {
   return normalizeUsage({
@@ -4026,7 +4227,8 @@ function localUsageRecord(fields: {
     usageStatusText: LOCAL_USAGE_STATUS,
     todayPrompts: fields.todayPrompts, todaySessions: fields.todaySessions, todayTotalTokens: fields.todayTotalTokens,
     totalPrompts: fields.totalPrompts, totalSessions: fields.totalSessions, updatedAt: now,
-    modelUsage: fields.modelUsage, todayTokensByModel: fields.todayTokensByModel, recentDays: fields.recentDays,
+    modelUsage: fields.modelUsage, todayTokensByModel: fields.todayTokensByModel, todayModelUsage: fields.todayModelUsage,
+    recentDays: fields.recentDays,
   });
 }
 // Each pass sums the per-file entries again, so a new local day needs no
@@ -4075,6 +4277,7 @@ function grokLocalUsage(): any | null {
   const today = localDayKey(now);
   const modelUsage: Record<string, TokenUsage> = {};
   const todayTokensByModel: Record<string, number> = {};
+  const todayModelUsage: Record<string, TokenUsage> = {};
   const daily = new Map<string, number>();
   let sessions = 0, todaySessions = 0;
   for (const [, entry] of entries) {
@@ -4087,6 +4290,9 @@ function grokLocalUsage(): any | null {
         if (day === today) todayTokensByModel[model] = (todayTokensByModel[model] || 0) + burn;
       }
     }
+    for (const [model, usage] of Object.entries(entry.dayUsage?.[today] || {})) {
+      addTokenUsage(todayModelUsage[model] ||= emptyTokenUsage(), usage);
+    }
     if (Object.values(entry.days[today] || {}).some(burn => burn > 0)) todaySessions++;
   }
   if (!sessions) return null;
@@ -4094,7 +4300,7 @@ function grokLocalUsage(): any | null {
     name: "Grok",
     todayPrompts: counts.grok?.today || 0, todaySessions, todayTotalTokens: daily.get(today) || 0,
     totalPrompts: counts.grok?.total || 0, totalSessions: sessions,
-    modelUsage, todayTokensByModel,
+    modelUsage, todayTokensByModel, todayModelUsage,
     recentDays: dayKeys.map(date => ({ date, messageCount: daily.get(date) || 0 })),
   });
 }
@@ -4107,7 +4313,10 @@ const CLAUDE_AUTH_REFRESH_FILE = "claude-auth-refresh.json";
 // forcing skips caches, never this limit.
 export function claudeRefreshDue(lastAt: number, stamp: number, expired: boolean, instance: string): boolean {
   if (!expired || instance === "overlay") return false;
-  return !(lastAt > 0 && stamp - lastAt < CLAUDE_AUTH_REFRESH_MS);
+  // Keep the 15-minute floor on small backward clock steps (e.g. NTP slews),
+  // but do not stay locked out indefinitely if a corrupt future timestamp or
+  // large clock jump puts lastAt more than one window ahead of stamp.
+  return !(lastAt > 0 && Math.abs(stamp - lastAt) < CLAUDE_AUTH_REFRESH_MS);
 }
 function lastClaudeAuthRefreshAt(directory = STATE_DIR): number {
   const parsed = parseJsonBounded(readRegularFileLimited(join(directory, CLAUDE_AUTH_REFRESH_FILE), 1024) || "", 1024, 4);
@@ -4304,7 +4513,7 @@ export function readRemoteRoster(path = process.env.INFOMARCHY_REMOTE_ROSTER, st
 }
 
 // ---------------------------------------------------------------- main
-export function frameSnapshot(value: unknown): string {
+export function prepareSnapshot(value: unknown): { sanitized: any; payload: string } {
   // sanitizeForUi caps depth at 12 and every collection, so an input that
   // passed its own bounds but sits deeper inside the snapshot (a 22-level
   // object smuggled in as a pid) can no longer trip the budget check into
@@ -4318,12 +4527,18 @@ export function frameSnapshot(value: unknown): string {
   if (!structureWithinBudget(sanitized, MAX_JSON_NODES, MAX_JSON_DEPTH)) throw new Error("snapshot structure exceeded budget");
   const payload = JSON.stringify(sanitized);
   if (Buffer.byteLength(payload, "utf8") > MAX_SNAPSHOT_BYTES) throw new Error("snapshot exceeded byte budget");
+  return { sanitized, payload };
+}
+function framePreparedPayload(payload: string): string {
   const lines: string[] = [];
   for (let offset = 0; offset < payload.length; offset += OUTPUT_FRAME_CHARS) {
     lines.push(JSON.stringify({ v: 1, type: "chunk", data: payload.slice(offset, offset + OUTPUT_FRAME_CHARS) }));
   }
   lines.push(JSON.stringify({ v: 1, type: "end", chars: payload.length }));
   return lines.join("\n") + "\n";
+}
+export function frameSnapshot(value: unknown): string {
+  return framePreparedPayload(prepareSnapshot(value).payload);
 }
 
 function protocolError(message: string): string {
@@ -4479,9 +4694,9 @@ async function runCollector() {
   // and a probe that costs a full tick on every remote host is one nobody can
   // afford to leave on. One line of JSON, bounded, no framing.
   if (process.argv.includes("--fleet-sessions")) {
-    const sessions = await liveSessions(scanProcs());
-    attachStaleness(sessions);
-    process.stdout.write(fleetSessionsPayload(sessions) + "\n");
+    const sessions = await liveSessions(scanProcs(), { light: true });
+    attachStaleness(sessions, Date.now(), { skipStale: true });
+    await emit(fleetSessionsPayload(sessions) + "\n");
     return;
   }
   const pids = scanProcs();
@@ -4540,13 +4755,14 @@ async function runCollector() {
     },
   };
 
+  const prepared = prepareSnapshot(snapshot);
   const webCfg = parseJsonBounded(readRegularFileLimited(join(STATE_DIR, "web.json"), 8192) || "", 8192, 12);
   const webListening = !!(webCfg && typeof webCfg === "object" && (
     webCfg.listening === true
     || (webCfg.listening !== false && (typeof webCfg.token === "string" || (Array.isArray(webCfg.tokens) && webCfg.tokens.length)))
   ));
   if (webListening) {
-    writePrivateStateFile(STATE_DIR, "web-snapshot.json", JSON.stringify(snapshot));
+    writePrivateStateFile(STATE_DIR, "web-snapshot.json", prepared.payload);
   }
   try {
     writePrivateStateFile(STATE_DIR, basename(PREV_FILE), JSON.stringify({
@@ -4561,7 +4777,7 @@ async function runCollector() {
       sessionNotifications: notificationState.tracked,
     }));
   } catch {}
-  await emit(frameSnapshot(snapshot));
+  await emit(framePreparedPayload(prepared.payload));
 }
 
 // process.stdout.write() is asynchronous in Bun. Exiting right after it

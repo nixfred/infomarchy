@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "fs";
+import { Database } from "bun:sqlite";
+import { tmpdir } from "os";
+import { join } from "path";
 import {
   emptyHermesUsageStore, hermesUsageRefreshDue, hermesUsageSummary, parseHermesUsageRows, parseKeyUsage,
-  parseHermesUsageStoreText, refreshHermesUsage, HERMES_USAGE_REFRESH_MS, type UsageRunner,
+  parseHermesUsageStoreText, refreshHermesUsage, sshArgs, HERMES_USAGE_REFRESH_MS, HERMES_USAGE_STALE_MAX_MS, type UsageRunner,
 } from "./hermes-usage";
 
 const sqliteJson = (rows: object[]) => JSON.stringify(rows);
@@ -110,6 +114,61 @@ describe("refreshHermesUsage", () => {
     const runner: UsageRunner = async () => { throw new Error("should not be called"); };
     const store = await refreshHermesUsage(emptyHermesUsageStore(), 5000, [], runner);
     expect(store).toEqual({ checkedAt: 5000, results: [] });
+  });
+
+  test("empty sqlite3 -json 0-byte result emits [] via remote command and reads as ok: true", async () => {
+    const home = mkdtempSync(join(tmpdir(), "infomarchy-hermes-empty-"));
+    try {
+      mkdirSync(join(home, ".hermes"), { recursive: true });
+      const db = new Database(join(home, ".hermes", "state.db"));
+      db.run(`CREATE TABLE session_model_usage (
+        session_id TEXT, model TEXT, billing_provider TEXT, api_call_count INTEGER,
+        input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+        cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL, last_seen REAL
+      )`);
+      db.close();
+      const args = sshArgs("vps");
+      const remoteCmd = args[args.length - 1];
+      const runShell: UsageRunner = async () => {
+        const proc = Bun.spawn(["sh", "-c", remoteCmd], { env: { ...process.env, HOME: home }, stdout: "pipe", stderr: "ignore" });
+        const out = await new Response(proc.stdout).text();
+        await proc.exited;
+        return out;
+      };
+      const store = await refreshHermesUsage(emptyHermesUsageStore(), 7000, [{ label: "vps", host: "vps" }], runShell);
+      expect(store.results[0]).toEqual({ host: "vps", ok: true, rows: [], keyUsage: null, checkedAt: 7000 });
+      // Missing DB still reports ok: false instead of fabricating [].
+      rmSync(join(home, ".hermes", "state.db"));
+      const missing = await refreshHermesUsage(emptyHermesUsageStore(), 8000, [{ label: "vps", host: "vps" }], runShell);
+      expect(missing.results[0]).toEqual({ host: "vps", ok: false, rows: [], keyUsage: null, checkedAt: 8000 });
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  test("preserves prior rows and key usage on transient probe failure until staleness ceiling", async () => {
+    const okRunner: UsageRunner = async () => combined(
+      sqliteJson([{ session_id: "s1", model: "deepseek/deepseek-v4.1-flash", input_tokens: 100, output_tokens: 20, last_seen: 1700000000 }]),
+      JSON.stringify(sampleKeyUsage),
+    );
+    const failRunner: UsageRunner = async () => "";
+    const t0 = 10_000_000;
+    const initial = await refreshHermesUsage(emptyHermesUsageStore(), t0, [{ label: "vps", host: "vps" }], okRunner);
+    expect(initial.results[0].ok).toBe(true);
+    expect(initial.results[0].rows).toHaveLength(1);
+    expect(initial.results[0].keyUsage?.usageTotal).toBeCloseTo(10.618429343, 6);
+
+    // Transient SSH failure 2 minutes later preserves prior data and original checkedAt.
+    const transient = await refreshHermesUsage(initial, t0 + 120_000, [{ label: "vps", host: "vps" }], failRunner);
+    expect(transient.checkedAt).toBe(t0 + 120_000);
+    expect(transient.results[0].ok).toBe(true);
+    expect(transient.results[0].rows).toHaveLength(1);
+    expect(transient.results[0].keyUsage?.usageTotal).toBeCloseTo(10.618429343, 6);
+    expect(transient.results[0].checkedAt).toBe(t0);
+    expect(hermesUsageSummary(transient, ["2026-09-18"])).not.toBeNull();
+
+    // Sustained failure past HERMES_USAGE_STALE_MAX_MS stops serving stale data.
+    const expired = await refreshHermesUsage(transient, t0 + HERMES_USAGE_STALE_MAX_MS, [{ label: "vps", host: "vps" }], failRunner);
+    expect(expired.results[0]).toEqual({ host: "vps", ok: false, rows: [], keyUsage: null, checkedAt: t0 + HERMES_USAGE_STALE_MAX_MS });
+    expect(hermesUsageSummary(expired, ["2026-09-18"])).toBeNull();
   });
 });
 

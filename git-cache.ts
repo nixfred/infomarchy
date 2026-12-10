@@ -294,7 +294,8 @@ export function planGitRefresh(cwds: string[], cache: GitCache, at: number, stam
 // treating it as dead and starting a second worker.
 export const GIT_CLAIM_GRACE_MS = 10_000;
 export function gitWorkerAlive(lock: any, at: number, isAlive: (pid: number) => boolean, maxMs = GIT_WORKER_MAX_MS): boolean {
-  const pid = Number(lock?.pid), started = Number(lock?.at);
+  const pid = typeof lock?.pid === "number" ? lock.pid : NaN;
+  const started = typeof lock?.at === "number" ? lock.at : NaN;
   if (!Number.isFinite(started) || started <= 0 || at < started - 1000) return false;
   if (pid === 0) return at - started < GIT_CLAIM_GRACE_MS;
   return Number.isInteger(pid) && pid > 1 && at - started < maxMs + 5000 && isAlive(pid);
