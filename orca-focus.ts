@@ -25,11 +25,14 @@ export function validOrcaHandle(value: unknown): string {
 
 // The desk inherits the compositor's PATH, not a login shell's. Orca installs
 // as an AppImage symlinked into ~/bin, which is on PATH on this desk but is
-// not guaranteed anywhere else, so resolve it rather than hoping.
+// not guaranteed anywhere else, so resolve it rather than hoping. Check ~/bin
+// before /usr/bin so GNOME's screen reader at /usr/bin/orca never shadows it.
 export function resolveOrcaBinary(home = process.env.HOME || ""): string {
+  const userBin = home ? home + "/bin/orca" : "";
+  try { if (userBin && existsSync(userBin)) return userBin; } catch {}
   const found = typeof Bun !== "undefined" ? Bun.which("orca") : "";
-  if (found) return found;
-  for (const candidate of [home ? home + "/bin/orca" : "", "/usr/local/bin/orca", "/usr/bin/orca"]) {
+  if (found && found !== "/usr/bin/orca") return found;
+  for (const candidate of ["/usr/local/bin/orca", found || "", "/usr/bin/orca"]) {
     try { if (candidate && existsSync(candidate)) return candidate; } catch {}
   }
   return "orca";
@@ -46,16 +49,26 @@ export function orcaSwitchArgv(handle: unknown, binary = "orca"): string[] {
 // Resolves true only when the CLI exits 0. A handle for a tab Orca has since
 // closed exits non-zero, and the caller treats that as "no jump" rather than
 // pretending the click worked.
-export async function switchToOrcaTerminal(handle: unknown, timeoutMs = ORCA_TIMEOUT_MS, binary = resolveOrcaBinary()): Promise<boolean> {
+export async function switchToOrcaTerminal(handle: unknown, timeoutMs = ORCA_TIMEOUT_MS, binary = resolveOrcaBinary(), killGraceMs = 500): Promise<boolean> {
   const argv = orcaSwitchArgv(handle, binary);
   if (!argv.length) return false;
+  let child: ReturnType<typeof Bun.spawn>;
   try {
-    const child = Bun.spawn(argv, { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
-    const timer = setTimeout(() => { try { child.kill(); } catch {} }, timeoutMs);
+    child = Bun.spawn(argv, { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+  } catch { return false; }
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const timer = setTimeout(() => {
+    try { child.kill("SIGTERM"); } catch {}
+    killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, killGraceMs);
+  }, timeoutMs);
+  try {
     const code = await child.exited;
-    clearTimeout(timer);
     return code === 0;
   } catch { return false; }
+  finally {
+    clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
+  }
 }
 
 if (import.meta.main) {

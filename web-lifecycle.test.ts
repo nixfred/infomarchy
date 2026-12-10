@@ -82,14 +82,19 @@ test("private listener binds loopback, stops its child, and can enable again", a
 
 test("missing prerequisites and failed Serve setup exit without starting any other listener", async () => {
   for (const ready of [false, true]) {
+    // Seed listening: true so we prove failed setup always clears it rather than leaving stale listening state.
+    const cfgPath = join(root, "infomarchy/web.json");
+    const seeded = JSON.parse(readFileSync(cfgPath, "utf8"));
+    writeFileSync(cfgPath, JSON.stringify({ ...seeded, listening: true }), { mode: 0o600 });
     const fixture = join(root, `failed-${ready}.ts`);
     writeFileSync(fixture, `
       import { serve } from ${JSON.stringify(join(import.meta.dir, "web-server.ts"))};
-      await serve('tailscale', {
+      const ok = await serve('tailscale', {
         inspectTailscale: async () => ({ok:${ready},state:'missing',message:'Install Tailscale first.',origin:'https://desk.example.ts.net:8788'}),
         startServe: () => Bun.spawn(['/usr/bin/false'], {stdout:'ignore',stderr:'ignore'}),
         serveMappingReady: async () => false,
       });
+      if (ok) process.exit(9);
     `);
     const proc = Bun.spawn([process.execPath, fixture], {
       env: { HOME: root, XDG_STATE_HOME: root, INFOMARCHY_WEB_PORT: "0", PATH: "/usr/bin:/bin" },
@@ -106,6 +111,39 @@ test("missing prerequisites and failed Serve setup exit without starting any oth
       expect(status.ready).toBe(false);
       expect(status.mode).toBe("tailscale");
       expect(status.origin).toBe("");
+      const saved = JSON.parse(readFileSync(cfgPath, "utf8"));
+      expect(saved.listening).toBe(false);
     } finally { clearTimeout(deadline); proc.kill("SIGKILL"); await proc.exited; }
   }
+});
+
+test("unexpected Tailscale Serve exit emits a JSON shutdown status and clears listening", async () => {
+  const state = mkdtempSync(join(root, "proxy-exit-"));
+  const fixture = join(state, "listener.ts");
+  writeFileSync(fixture, `
+    import { serve } from ${JSON.stringify(join(import.meta.dir, "web-server.ts"))};
+    await serve('tailscale', {
+      inspectTailscale: async () => ({ ok: true, state: 'ready', message: '', origin: 'https://desk.example.ts.net:8788' }),
+      startServe: () => Bun.spawn(['/bin/sh', '-c', 'sleep 0.35; exit 1'], { stdout: 'ignore', stderr: 'ignore' }),
+      serveMappingReady: async () => true,
+    });
+  `);
+  const proc = Bun.spawn([process.execPath, fixture], {
+    env: { HOME: state, XDG_STATE_HOME: state, INFOMARCHY_WEB_PORT: "0", PATH: "/usr/bin:/bin" },
+    stdout: "pipe", stderr: "ignore",
+  });
+  const deadline = setTimeout(() => proc.kill("SIGKILL"), 5000);
+  try {
+    const output = await new Response(proc.stdout).text();
+    expect(await proc.exited).toBe(0);
+    const lines = output.trim().split("\n").map(line => JSON.parse(line));
+    expect(lines.length).toBe(2);
+    expect(lines[0]).toMatchObject({ ok: true, ready: true, mode: "tailscale" });
+    expect(lines[1]).toMatchObject({ ok: false, ready: false });
+    expect(lines[1].message).toContain("Tailscale Serve stopped");
+    const status = JSON.parse(readFileSync(join(state, "infomarchy/web-status.json"), "utf8"));
+    expect(status.ready).toBe(false);
+    const saved = JSON.parse(readFileSync(join(state, "infomarchy/web.json"), "utf8"));
+    expect(saved.listening).toBe(false);
+  } finally { clearTimeout(deadline); proc.kill("SIGKILL"); await proc.exited; }
 });

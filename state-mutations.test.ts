@@ -221,3 +221,46 @@ test("every setting InfoSettings loads is one the patch writer accepts, and no c
     expect(patchDashboard(state, { [key]: samples[key] }) ? key : `rejected ${key}`).toBe(key);
   }
 });
+
+test("manualHttps rejects unknown or prototype keys and persists the normalized shape", () => {
+  const state = join(mkdtempSync(join(root, "manual-norm-")), "infomarchy");
+  const valid = {
+    hostname: "  DESK.LocalHost  ",
+    bind: "192.168.1.20",
+    port: "8789",
+    certPath: "/etc/ssl/chain.pem",
+    keyPath: "/etc/ssl/key.pem",
+    fingerprint: "AB:CD:" + "EF".repeat(30),
+  };
+  expect(patchDashboard(state, { manualHttps: { ...valid, extraKey: "sneaky" } })).toBe(false);
+  expect(patchDashboard(state, JSON.parse(`{"manualHttps":{"__proto__":{"polluted":true},${JSON.stringify(valid).slice(1)}}`))).toBe(false);
+  expect(patchDashboard(state, { manualHttps: { ...valid, constructor: "bad" } })).toBe(false);
+  expect(patchDashboard(state, { manualHttps: valid })).toBe(true);
+  const saved = JSON.parse(readFileSync(join(state, "dashboard.json"), "utf8"));
+  expect(saved.manualHttps).toEqual({
+    hostname: "desk.localhost",
+    bind: "192.168.1.20",
+    port: 8789,
+    certPath: "/etc/ssl/chain.pem",
+    keyPath: "/etc/ssl/key.pem",
+    fingerprint: "abcd" + "ef".repeat(30),
+  });
+});
+
+test("notificationEvents prunes non-numeric, expired and future entries", () => {
+  const dir = mkdtempSync(join(root, "notif-prune-"));
+  const now = Date.now();
+  writeFileSync(join(dir, "dashboard.json"), JSON.stringify({
+    notificationEvents: {
+      validOld: now - 1000,
+      corruptStr: "not-a-number",
+      corruptObj: { nested: 1 },
+      corruptNull: null,
+      expired: now - 8 * 86400000,
+      future: now + 60000,
+    },
+  }));
+  expect(patchDashboard(dir, { notificationEvents: { fresh: now } })).toBe(true);
+  const saved = JSON.parse(readFileSync(join(dir, "dashboard.json"), "utf8"));
+  expect(Object.keys(saved.notificationEvents).sort()).toEqual(["fresh", "validOld"]);
+});

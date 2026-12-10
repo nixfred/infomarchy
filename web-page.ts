@@ -281,7 +281,10 @@ export const FALLBACK_THEME: ThemeColors = {
 };
 
 function hexColor(value: string, fallback: string): string {
-  return /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(value) ? value : fallback;
+  if (/^#[0-9a-fA-F]{6}$/.test(value)) return value;
+  if (/^#[0-9a-fA-F]{3}$/.test(value)) return "#" + value[1] + value[1] + value[2] + value[2] + value[3] + value[3];
+  if (/^#[0-9a-fA-F]{3}$/.test(fallback)) return "#" + fallback[1] + fallback[1] + fallback[2] + fallback[2] + fallback[3] + fallback[3];
+  return fallback;
 }
 
 function themeRole(theme: ThemeColors, role: keyof ThemeColors): string {
@@ -292,7 +295,7 @@ export function parseThemeColors(raw: string): ThemeColors {
   const pick = (keys: string[], fallback: string) => {
     for (const key of keys) {
       const match = raw.match(new RegExp(`(?:^|\\n)${key}\\s*=\\s*"?(#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3}))"?`, "i"));
-      if (match && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(match[1])) return match[1];
+      if (match && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(match[1])) return hexColor(match[1], fallback);
     }
     return fallback;
   };
@@ -621,7 +624,7 @@ function changeSummary(item: any): string {
   const files = Array.isArray(c.files) ? c.files.length : Number(c.fileCount || 0);
   const ahead = Number(item.git?.ahead || 0);
   const behind = Number(item.git?.behind || 0);
-  const bits = [];
+  const bits: string[] = [];
   if (files) bits.push(files + " files");
   if (ahead) bits.push("↑" + ahead);
   if (behind) bits.push("↓" + behind);

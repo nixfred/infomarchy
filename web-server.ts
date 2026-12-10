@@ -469,6 +469,23 @@ export function readBackgroundImage(): { type: string; bytes: Buffer } | null {
   }
 }
 
+export function hasValidBackgroundImage(path = resolveBackgroundPath()): boolean {
+  if (!path || path.length > 512 || path.includes("\0")) return false;
+  let fd = -1;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_BG_BYTES) return false;
+    const head = Buffer.alloc(12);
+    const n = readSync(fd, head, 0, 12, 0);
+    return n > 0 && !!imageContentType(head.subarray(0, n));
+  } catch {
+    return false;
+  } finally {
+    if (fd >= 0) try { closeSync(fd); } catch {}
+  }
+}
+
 export function parseAsciiQr(text: string): string[] {
   const lines = String(text || "").replace(/\r/g, "").split("\n").filter(line => line.length > 0).slice(0, 80);
   const rows: string[] = [];
@@ -567,7 +584,8 @@ export function handleRequest(input: {
   contentLength: number;
   tokens: WebToken[];
   cidrs: Cidr[];
-  snapshot: any | null;
+  snapshot?: any | null;
+  getSnapshot?: () => any | null;
   prefs?: DashPrefs;
   theme?: ThemeColors;
   background?: { type: string; bytes: Buffer } | null;
@@ -593,6 +611,12 @@ export function handleRequest(input: {
 
   const path = String(input.pathname || "");
   if (path.length > 256 || path.includes("..") || path.includes("//") || path.includes("\\") || path.includes("%")) return reply(404, "not found");
+  const bare = path.match(/^\/t\/([0-9a-f]{48})$/);
+  if (bare) {
+    if (!tokenAllowed(bare[1], input.tokens || [])) return reply(404, "not found");
+    if (method !== "GET" && method !== "HEAD") return reply(405, "method not allowed");
+    return { status: 308, headers: { ...SECURITY_HEADERS, Location: `/t/${bare[1]}/` }, body: "" };
+  }
   const match = path.match(/^\/t\/([0-9a-f]{48})\/(snapshot\.json|bg|prefs)?$/);
   if (!match || !tokenAllowed(match[1], input.tokens || [])) return reply(404, "not found");
 
@@ -615,9 +639,10 @@ export function handleRequest(input: {
     if (method === "HEAD") result.body = "";
     return result;
   }
-  if (!input.snapshot) return reply(503, "collecting");
+  const snapshot = input.getSnapshot ? input.getSnapshot() : input.snapshot;
+  if (!snapshot) return reply(503, "collecting");
   const prefs = input.prefs || loadDashPrefs();
-  const masked = filterWebSnapshot(input.snapshot, prefs.privacyMode);
+  const masked = filterWebSnapshot(snapshot, prefs.privacyMode);
   if (match[2] === "snapshot.json") {
     const body = JSON.stringify({ ts: masked.ts || 0, ai: { sessions: take(masked.ai?.sessions, 12), attention: take(masked.ai?.attention, 8), usage: masked.ai?.usage || {} } });
     const result = reply(200, body, "application/json; charset=utf-8");
@@ -626,8 +651,8 @@ export function handleRequest(input: {
   }
   const nonce = newNonce();
   const theme = input.theme || loadTheme();
-  const hasBackground = input.background === undefined ? !!resolveBackgroundPath() : !!input.background;
-  const bgRev = input.background === undefined ? backgroundRevision() : (hasBackground ? "1-1" : "");
+  const hasBackground = input.background === undefined ? hasValidBackgroundImage() : !!input.background;
+  const bgRev = input.background === undefined ? (hasBackground ? backgroundRevision() : "") : (hasBackground ? "1-1" : "");
   const html = renderPage(masked, pagePath, nonce, prefs, theme, hasBackground, bgRev);
   const result = reply(200, html, "text/html; charset=utf-8", nonce);
   if (method === "HEAD") result.body = "";
@@ -642,8 +667,9 @@ export function loadSnapshot(): any | null {
 }
 
 export function tokenById(config: WebConfig, id: string): WebToken | null {
+  if (!id) return config.tokens[0] || null;
   const wanted = validTokenId(id);
-  if (!wanted) return config.tokens[0] || null;
+  if (!wanted) return null;
   return config.tokens.find(row => row.id === wanted) || null;
 }
 
@@ -654,6 +680,18 @@ export function publishSnapshot(snapshot: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+function clearListeningFlag(): void {
+  try {
+    withStateLock(STATE_DIR, "web-config.lock", () => {
+      const existing = loadConfig();
+      if (existing && existing.listening) {
+        existing.listening = false;
+        saveConfig(existing);
+      }
+    });
+  } catch {}
 }
 
 export function disableWebFiles(): void {
@@ -716,73 +754,109 @@ export function refuseAccessMode(mode: unknown): boolean {
   return true;
 }
 
-export async function serve(mode = process.argv[3], integration = { inspectTailscale, startServe, serveMappingReady }) {
+export async function serve(mode = process.argv[3], integration = { inspectTailscale, startServe, serveMappingReady }): Promise<boolean> {
   if (!ACCESS_MODES.includes(mode)) throw new Error("Unknown Web Mode access mode");
   const extra = process.argv.filter(arg => parseCidr(arg)).slice(0, MAX_EXTRA_CIDRS);
-  const config = ensureConfig(extra, true);
-  const requestedPort = process.env.INFOMARCHY_WEB_PORT === "0" ? 0 : (validPort(process.env.INFOMARCHY_WEB_PORT) || config.port);
   const tailscale = mode === "tailscale";
   writeWebStatus(false, mode, "", "Starting listener…");
   let manual: ReturnType<typeof loadManualTls> | null = null;
   if (mode === "manual") {
     try { manual = loadManualTls(readManualPrefs()); }
     catch (e) {
+      clearListeningFlag();
       const message = e instanceof Error ? e.message : "Manual HTTPS setup failed.";
       writeWebStatus(false, mode, "", message);
       console.log(JSON.stringify({ ok: false, message }));
-      return;
+      return false;
     }
   }
   let externalOrigin = manual?.origin || "";
   let proxy: ReturnType<typeof startServe> | null = null;
-  let ready = !tailscale;
   if (tailscale) {
     const status = await integration.inspectTailscale();
     if (!status.ok) {
+      clearListeningFlag();
       writeWebStatus(false, "tailscale", "", status.message);
       console.log(JSON.stringify({ ok: false, message: status.message }));
-      return;
+      return false;
     }
     externalOrigin = status.origin;
   }
-  const server = Bun.serve({
-    hostname: manual ? manual.config.bind : "127.0.0.1",
-    port: manual ? manual.config.port : requestedPort,
-    ...(manual ? { tls: manual.tls } : {}),
-    maxRequestBodySize: MAX_REQUEST_BYTES,
-    idleTimeout: 10,
-    async fetch(req, srv) {
-      const sourceIp = canonicalIp(srv.requestIP(req)?.address || "");
-      const url = new URL(req.url);
-      const live = loadConfig();
-      const candidate = url.pathname.match(/^\/t\/([0-9a-f]{48})\//)?.[1] || "";
-      const viewer = live?.tokens.find(row => tokensEqual(candidate, row.token));
-      // Serve connects every viewer from loopback. Give authenticated viewers
-      // separate budgets; invalid credentials still share the peer IP bucket.
-      if (!rateOk(sourceIp + (viewer ? ":" + viewer.id : ""))) return new Response("rate", { status: 429, headers: SECURITY_HEADERS });
-      if (!ready || !live || !live.listening || (manual && Date.now() >= manual.expiresAt)) return new Response("unavailable", { status: 503, headers: SECURITY_HEADERS });
-      const path = url.pathname;
-      const pathname = path.endsWith("/") || path.endsWith("snapshot.json") || path.endsWith("/bg") || path.endsWith("/prefs") ? path : path + "/";
-      const result = handleRequest({
-        method: req.method,
-        pathname,
-        host: req.headers.get("host") || "",
-        origin: req.headers.get("origin"),
-        sourceIp,
-        contentLength: Number(req.headers.get("content-length") || 0),
-        tokens: live.tokens,
-        externalOrigin,
-        manualTls: !!manual,
-        cidrs: parseCidrList(live.extraCidrs),
-        snapshot: loadSnapshot(),
-        body: req.method.toUpperCase() === "POST" ? await req.text() : "",
-        contentType: req.headers.get("content-type") || "",
-      });
-      return new Response(result.body, { status: result.status, headers: result.headers });
-    },
-  });
+  const config = ensureConfig(extra, false);
+  const requestedPort = process.env.INFOMARCHY_WEB_PORT === "0" ? 0 : (validPort(process.env.INFOMARCHY_WEB_PORT) || config.port);
+  const externalHost = new URL(externalOrigin).host.toLowerCase();
+  let ready = false;
+  let server: ReturnType<typeof Bun.serve>;
+  try {
+    server = Bun.serve({
+      hostname: manual ? manual.config.bind : "127.0.0.1",
+      port: manual ? manual.config.port : requestedPort,
+      ...(manual ? { tls: manual.tls } : {}),
+      development: false,
+      maxRequestBodySize: MAX_REQUEST_BYTES,
+      idleTimeout: 10,
+      error() {
+        return new Response("error", { status: 500, headers: SECURITY_HEADERS });
+      },
+      async fetch(req, srv) {
+        const sourceIp = canonicalIp(srv.requestIP(req)?.address || "");
+        let url: URL;
+        try { url = new URL(req.url); }
+        catch {
+          const allowed = rateOk(sourceIp);
+          return new Response(allowed ? "forbidden" : "rate limited", { status: allowed ? 403 : 429, headers: SECURITY_HEADERS });
+        }
+        const live = loadConfig();
+        const candidate = url.pathname.match(/^\/t\/([0-9a-f]{48})(?:\/|$)/)?.[1] || "";
+        const viewer = live?.tokens.find(row => tokensEqual(candidate, row.token));
+        // Serve connects every viewer from loopback. Give authenticated viewers
+        // separate budgets; invalid credentials still share the peer IP bucket.
+        if (!rateOk(sourceIp + (viewer ? ":" + viewer.id : ""))) return new Response("rate", { status: 429, headers: SECURITY_HEADERS });
+        if (!ready || !live || !live.listening || (manual && Date.now() >= manual.expiresAt)) return new Response("unavailable", { status: 503, headers: SECURITY_HEADERS });
+        const method = req.method.toUpperCase();
+        const pathname = url.pathname;
+        const host = req.headers.get("host") || "";
+        const origin = req.headers.get("origin");
+        const contentType = req.headers.get("content-type") || "";
+        const rawLength = req.headers.get("content-length");
+        const contentLength = rawLength === null ? 0 : Number(rawLength);
+        const cidrs = parseCidrList(live.extraCidrs);
+        const sourceAllowed = manual ? ipAllowed(sourceIp, cidrs) : sourceIp === "127.0.0.1";
+        const readBody = method === "POST"
+          && !!viewer
+          && pathname === `/t/${viewer.token}/prefs`
+          && sourceAllowed
+          && host.toLowerCase() === externalHost
+          && origin === externalOrigin
+          && jsonContentType(contentType)
+          && Number.isFinite(contentLength) && contentLength >= 0 && contentLength <= 4096;
+        const body = readBody ? await req.text() : "";
+        const result = handleRequest({
+          method: req.method,
+          pathname,
+          host,
+          origin,
+          sourceIp,
+          contentLength,
+          tokens: live.tokens,
+          externalOrigin,
+          manualTls: !!manual,
+          cidrs,
+          getSnapshot: loadSnapshot,
+          body,
+          contentType,
+        });
+        return new Response(result.body, { status: result.status, headers: result.headers });
+      },
+    });
+  } catch (e) {
+    clearListeningFlag();
+    throw e;
+  }
   let expiryTimer: ReturnType<typeof setInterval> | undefined;
+  let stopping = false;
   const stop = () => {
+    stopping = true;
     if (expiryTimer) clearInterval(expiryTimer);
     ready = false;
     server.stop(true);
@@ -793,36 +867,54 @@ export async function serve(mode = process.argv[3], integration = { inspectTails
   process.on("exit", stop);
   if (manual) expiryTimer = setInterval(() => {
     if (Date.now() >= manual.expiresAt) {
+      const message = "Certificate expired. Install a valid certificate, update its fingerprint and retry.";
       stop();
-      writeWebStatus(false, "manual", "", "Certificate expired. Install a valid certificate, update its fingerprint and retry.");
+      clearListeningFlag();
+      writeWebStatus(false, "manual", "", message);
+      console.log(JSON.stringify({ ok: false, ready: false, message }));
     }
   }, 30000);
   if (tailscale) {
     writeWebStatus(false, "tailscale", "", "Configuring private HTTPS…");
     proxy = integration.startServe(server.port);
     const deadline = Date.now() + 12000;
+    let mapped = false;
     while (Date.now() < deadline && proxy.exitCode === null) {
-      if (await integration.serveMappingReady(externalOrigin, server.port)) { ready = true; break; }
+      if (await integration.serveMappingReady(externalOrigin, server.port)) { mapped = true; break; }
       await Bun.sleep(400);
     }
-    if (!ready) {
+    if (!mapped) {
       stop();
+      clearListeningFlag();
       const message = "Serve setup failed. Enable MagicDNS and HTTPS certificates in the Tailscale admin console. Check local Serve permissions, then retry. No other listener was started.";
       writeWebStatus(false, "tailscale", "", message);
       console.log(JSON.stringify({ ok: false, message }));
-      return;
+      return false;
     }
     proxy.exited.then(() => {
+      if (stopping) return;
+      const message = "Tailscale Serve stopped. Check the connection and choose RETRY SETUP.";
       stop();
-      writeWebStatus(false, "tailscale", "", "Tailscale Serve stopped. Check the connection and choose RETRY SETUP.");
+      clearListeningFlag();
+      writeWebStatus(false, "tailscale", "", message);
+      console.log(JSON.stringify({ ok: false, ready: false, message }));
     });
   }
+  try {
+    ensureConfig([], true);
+  } catch (e) {
+    stop();
+    clearListeningFlag();
+    throw e;
+  }
+  ready = true;
   writeWebStatus(true, mode, externalOrigin, "");
   console.log(JSON.stringify({ ok: true, ready: true, port: server.port, mode }));
+  return true;
 }
 
 if (import.meta.main) {
-  const cmd = process.argv[2] || "serve";
+  const cmd = process.argv.length <= 2 ? "serve" : process.argv[2];
   if (cmd === "disable") {
     disableWebFiles();
     process.exit(0);
@@ -895,9 +987,14 @@ if (import.meta.main) {
     process.exit(ok ? 0 : 1);
   }
   if (cmd === "cidrs") {
-    const config = ensureConfig(process.argv.slice(3));
-    await Bun.write(Bun.stdout, JSON.stringify({ ok: true, extraCidrs: config.extraCidrs, defaults: DEFAULT_CIDRS }) + "\n");
-    process.exit(0);
+    try {
+      const config = ensureConfig(process.argv.slice(3));
+      await Bun.write(Bun.stdout, JSON.stringify({ ok: true, extraCidrs: config.extraCidrs, defaults: DEFAULT_CIDRS }) + "\n");
+      process.exit(0);
+    } catch {
+      await Bun.write(Bun.stdout, JSON.stringify({ ok: false }) + "\n");
+      process.exit(1);
+    }
   }
   if (cmd === "qr") {
     const config = loadConfig();
@@ -916,9 +1013,16 @@ if (import.meta.main) {
     await Bun.write(Bun.stdout, JSON.stringify({ ok: rows.length > 0, size: rows.length, rows }) + "\n");
     process.exit(rows.length ? 0 : 1);
   }
+  if (cmd !== "serve") {
+    console.log(JSON.stringify({ ok: false, message: "Unknown command" }));
+    process.exit(2);
+  }
   if (refuseAccessMode(process.argv[3])) process.exit(1);
-  try { await serve(); }
-  catch {
+  try {
+    const started = await serve();
+    if (!started) process.exit(1);
+  } catch {
+    clearListeningFlag();
     writeWebStatus(false, process.argv[3], "", "Listener setup failed. Check port availability and state-file permissions, then retry.");
     console.log(JSON.stringify({ ok: false, message: "Listener setup failed. Check port availability and state-file permissions, then retry." }));
     process.exit(1);

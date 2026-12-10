@@ -71,6 +71,38 @@ describe("url prints no credential unless asked", () => {
       expect(r.out + r.err).not.toMatch(/[0-9a-f]{48}/);
     }
   });
+
+  test("malformed token id fails closed instead of falling back to the first token", async () => {
+    const state = readyState();
+    for (const args of [["url", "not-a-valid-id", "--reveal"], ["url", "not-a-valid-id"], ["qr", "not-a-valid-id"]]) {
+      const r = await cli(state, ...args);
+      expect(r.json).toEqual({ ok: false });
+      expect(r.out + r.err).not.toMatch(/[0-9a-f]{48}/);
+    }
+  });
+});
+
+describe("unknown subcommands and corrupt cidrs config", () => {
+  test("unknown subcommands exit 2 without touching a live web-status.json", async () => {
+    const state = readyState();
+    const statusPath = join(state, "infomarchy", "web-status.json");
+    const before = readFileSync(statusPath, "utf8");
+    for (const args of [["--help"], ["bogus-cmd", "tailscale"]]) {
+      const r = await cli(state, ...args);
+      expect(r.code).toBe(2);
+      expect(r.json).toEqual({ ok: false, message: "Unknown command" });
+      expect(readFileSync(statusPath, "utf8")).toBe(before);
+    }
+  });
+
+  test("cidrs with corrupt web.json returns ok:false and exits 1 without crashing", async () => {
+    const state = readyState();
+    writeFileSync(join(state, "infomarchy", "web.json"), "{corrupt", { mode: 0o600 });
+    const r = await cli(state, "cidrs", "10.2.0.0/24");
+    expect(r.code).toBe(1);
+    expect(r.json).toEqual({ ok: false });
+    expect(r.err).toBe("");
+  });
 });
 
 describe("token-revoke says why", () => {

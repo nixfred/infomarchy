@@ -52,16 +52,16 @@ function readPem(path: string, secret: boolean): Buffer {
       const next = openSync(`/proc/self/fd/${dir}/${part}`, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       closeSync(dir); dir = next;
       const st = fstatSync(dir);
-      if (![0, process.getuid!()].includes(st.uid) || ((st.mode & 0o022) && !(st.uid === 0 && (st.mode & 0o1000)))) fail(`Untrusted ${label} directory. Use a protected directory without symlinks.`);
+      if (![0, process.getuid!()].includes(st.uid) || ((st.mode & 0o022) && !(st.uid === 0 && (st.mode & 0o1000)))) fail(`Untrusted ${label} directory. Use a protected directory without symlinks (permissions 0755 or 0700).`);
     }
     fd = openSync(`/proc/self/fd/${dir}/${parts.at(-1)}`, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const st = fstatSync(fd), limit = secret ? 32768 : 131072;
     if (!st.isFile() || ![0, process.getuid!()].includes(st.uid) || st.nlink !== 1 || (st.mode & (secret ? 0o077 : 0o022)) || st.size > limit)
-      fail(`Unsafe ${label} file. Use a bounded regular file. The private key must have mode 0600 or 0400.`);
+      fail(`Unsafe ${label} file. Use a bounded regular file with safe permissions (${secret ? "0600 or 0400" : "0644 or 0600"}).`);
     const buf = Buffer.alloc(limit + 1);
     let total = 0;
     while (total < buf.length) { const n = readSync(fd, buf, total, buf.length - total, null); if (!n) break; total += n; }
-    if (total > limit) fail(`${label} file is too large.`);
+    if (total > limit) fail(`${secret ? "Private key" : "Certificate chain"} file is too large.`);
     return buf.subarray(0, total);
   } finally { if (fd >= 0) closeSync(fd); closeSync(dir); }
 }
@@ -70,7 +70,11 @@ export function loadManualTls(raw: unknown, now = Date.now()) {
   if (!config) fail("Complete Manual HTTPS: hostname or private IPv4 address, private bind address, port (1024 to 65535), certificate/key paths and SHA-256 fingerprint.");
   let cert: Buffer, key: Buffer;
   try { cert = readPem(config.certPath, false); key = readPem(config.keyPath, true); }
-  catch { fail("Cannot safely read certificate/key files. Check paths, symlinks, ownership and private-key permissions (0600 or 0400)."); }
+  catch (e) {
+    const message = e instanceof Error ? e.message : "";
+    if (/^(Untrusted |Unsafe )|( file is too large\.$)/.test(message)) throw e;
+    fail("Cannot safely read certificate/key files. Check paths, symlinks, ownership and permissions (parent dirs 0755/0700, cert 0644/0600, key 0600/0400).");
+  }
   try {
     const pem = cert.toString("utf8"), matches = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
     if (!matches.length || matches.length > 8 || pem.replace(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g, "").trim()) fail("Use a PEM certificate chain, leaf certificate first (at most eight certificates).");

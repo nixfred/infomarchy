@@ -11,13 +11,18 @@ const BOOLS = ["notificationsEnabled", "quietHoursEnabled", "dashboardVisible", 
 const STRINGS = ["selectedOllamaModel", "ollamaHost"];
 const ORDERS = ["rightOrder", "opsOrder", "webNarrowOrder"];
 const BAD_KEYS = ["__proto__", "prototype", "constructor", "toJSON", "toString", "valueOf"];
+const MANUAL_HTTPS_KEYS = ["hostname", "bind", "port", "certPath", "keyPath", "fingerprint"];
 const object = (v: any) => v && typeof v === "object" && !Array.isArray(v);
 
 function validPatch(patch: any): boolean {
   if (!object(patch) || !Object.keys(patch).length || Buffer.byteLength(JSON.stringify(patch)) > 65536) return false;
   return Object.entries(patch).every(([key, value]: [string, any]) => {
     if (BAD_KEYS.includes(key)) return false;
-    if (key === "manualHttps") return !!parseManualHttps(value);
+    if (key === "manualHttps") {
+      if (!object(value)) return false;
+      if (Object.keys(value).some(k => BAD_KEYS.includes(k) || !MANUAL_HTTPS_KEYS.includes(k))) return false;
+      return !!parseManualHttps(value);
+    }
     if (MAPS.includes(key)) return object(value) && Object.entries(value).length <= 256 && Object.entries(value).every(([k, v]) =>
       k.length > 0 && k.length <= 512 && !BAD_KEYS.includes(k) &&
       (v === null || (key === "attentionMuted" || key === "notificationEvents" ? typeof v === "number" && Number.isFinite(v) :
@@ -53,7 +58,7 @@ export function patchDashboard(directory: string, patch: unknown): boolean {
         if (!object(current)) return false;
       }
       for (const [key, value] of Object.entries(patch as Record<string, any>)) {
-        if (!MAPS.includes(key)) { current[key] = value; continue; }
+        if (!MAPS.includes(key)) { current[key] = key === "manualHttps" ? parseManualHttps(value) : value; continue; }
         const next = Object.assign(Object.create(null), object(current[key]) ? current[key] : {});
         for (const [k, v] of Object.entries(value)) {
           delete next[k]; // updated entries become newest for bounded maps
@@ -61,7 +66,10 @@ export function patchDashboard(directory: string, patch: unknown): boolean {
         }
         if (key === "attentionMuted") for (const k of Object.keys(next)) if (!(next[k] < 0 || next[k] > Date.now())) delete next[k];
         if (key === "pinnedPrompts") for (const k of Object.keys(next)) if (next[k] !== true) delete next[k];
-        if (key === "notificationEvents") for (const k of Object.keys(next)) if (next[k] < Date.now() - 7 * 86400000 || next[k] > Date.now()) delete next[k];
+        if (key === "notificationEvents") {
+          const now = Date.now();
+          for (const k of Object.keys(next)) if (!(typeof next[k] === "number" && Number.isFinite(next[k]) && next[k] >= now - 7 * 86400000 && next[k] <= now)) delete next[k];
+        }
         const limit = key === "seenChanges" ? 64 : key === "pinnedPrompts" ? 200 : 256;
         let entries = Object.entries(next);
         if (key === "pinnedPrompts") entries.sort(([a], [b]) => Number(a.split(":").pop()) - Number(b.split(":").pop()));

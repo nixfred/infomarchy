@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import { orcaSwitchArgv, resolveOrcaBinary, switchToOrcaTerminal, validOrcaHandle } from "./orca-focus";
 import { sessionHostsFromEnvironment } from "./collector";
@@ -35,6 +36,24 @@ describe("Orca terminal handles", () => {
     expect(await switchToOrcaTerminal("not-a-handle", 1000, "false")).toBe(false);
     expect(await switchToOrcaTerminal("term_68dcb0de-301f-4633-9458-dcb5bad5978e", 1000, "false")).toBe(false);
     expect(await switchToOrcaTerminal("term_68dcb0de-301f-4633-9458-dcb5bad5978e", 1000, "true")).toBe(true);
+  });
+
+  test("prefers ~/bin/orca and escalates timeout from SIGTERM to SIGKILL", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "infomarchy-orca-test-"));
+    try {
+      mkdirSync(join(dir, "bin"));
+      const userOrca = join(dir, "bin", "orca");
+      writeFileSync(userOrca, "#!/bin/sh\nexit 0\n");
+      chmodSync(userOrca, 0o755);
+      expect(resolveOrcaBinary(dir)).toBe(userOrca);
+
+      const stubborn = join(dir, "stubborn-orca");
+      writeFileSync(stubborn, '#!/bin/sh\ntrap "" TERM\nsleep 30\n');
+      chmodSync(stubborn, 0o755);
+      const started = performance.now();
+      expect(await switchToOrcaTerminal("term_68dcb0de-301f-4633-9458-dcb5bad5978e", 50, stubborn, 100)).toBe(false);
+      expect(performance.now() - started).toBeLessThan(2000);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

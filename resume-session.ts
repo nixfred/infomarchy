@@ -55,7 +55,12 @@ if (import.meta.main) {
   if (args[0] === "daemon-attach") {
     const command = daemonAttachCommand(args[1], args[2]);
     if (!command) process.exit(2);
-    Bun.spawn(command, { stdout: "ignore", stderr: "ignore", stdin: "ignore" }).unref();
+    try {
+      Bun.spawn(command, { stdout: "ignore", stderr: "ignore", stdin: "ignore" }).unref();
+    } catch {
+      console.error("failed to launch terminal");
+      process.exit(1);
+    }
     process.exit(0);
   }
   const printOnly = args[0] === "--print";
@@ -67,8 +72,13 @@ if (import.meta.main) {
   }
   if (printOnly) console.log(JSON.stringify(command));
   else {
-    const child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-    child.unref();
+    try {
+      const child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      child.unref();
+    } catch {
+      console.error("failed to launch terminal");
+      process.exit(1);
+    }
   }
 }
 

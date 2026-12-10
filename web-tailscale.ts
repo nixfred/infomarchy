@@ -62,10 +62,12 @@ export function assessTailscale(status: any, config: any, help: string): TailSta
   return { ok: true, state: "ready", message: "Ready to configure private HTTPS on port 8788. Enable HTTPS certificates in the admin console if prompted by Tailscale.", origin };
 }
 
+export const TAILSCALE_STATUS_ARGS = ["/usr/bin/tailscale", "status", "--json", "--peers=false"];
+
 export async function inspectTailscale(): Promise<TailStatus> {
   if (!existsSync("/usr/bin/tailscale")) return failure("missing", "Install Tailscale on this computer, start tailscaled, and sign in. Then check again.");
   const [status, config, help] = await Promise.all([
-    boundedCommand(["/usr/bin/tailscale", "status", "--json"]),
+    boundedCommand(TAILSCALE_STATUS_ARGS),
     boundedCommand(["/usr/bin/tailscale", "serve", "status", "--json"]),
     boundedCommand(["/usr/bin/tailscale", "serve", "--help"], 65536, 4000, true),
   ]);

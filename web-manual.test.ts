@@ -16,13 +16,16 @@ openssl(["req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nod
 openssl(["req","-new","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-keyout","server.key","-out","server.csr","-subj","/CN=infomarchy.localhost"]);
 writeFileSync(join(dir,"extensions"),"subjectAltName=DNS:infomarchy.localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n");
 openssl(["x509","-req","-in","server.csr","-CA","ca.pem","-CAkey","ca.key","-CAcreateserial","-out","server.pem","-days","1","-extfile","extensions"]);
+chmodSync(join(dir,"ca.key"),0o600);
 chmodSync(join(dir,"server.key"),0o600);
 const leaf = new X509Certificate(readFileSync(join(dir,"server.pem")));
 writeFileSync(join(dir,"chain.pem"),readFileSync(join(dir,"server.pem"),"utf8")+readFileSync(join(dir,"ca.pem"),"utf8"));
+chmodSync(join(dir,"chain.pem"),0o644);
 const config = {hostname:"infomarchy.localhost",bind:"127.0.0.1",port:8789,certPath:join(dir,"chain.pem"),keyPath:join(dir,"server.key"),fingerprint:leaf.fingerprint256};
 
 writeFileSync(join(dir,"ip-extensions"),"subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n");
 openssl(["x509","-req","-in","server.csr","-CA","ca.pem","-CAkey","ca.key","-CAcreateserial","-out","server-ip.pem","-days","1","-extfile","ip-extensions"]);
+chmodSync(join(dir,"server-ip.pem"),0o644);
 const ipLeaf = new X509Certificate(readFileSync(join(dir,"server-ip.pem")));
 const ipConfig = {...config,hostname:"127.0.0.1",certPath:join(dir,"server-ip.pem"),fingerprint:ipLeaf.fingerprint256};
 test("literal private IP addresses require matching IP SANs, never DNS SAN or CN fallback", () => {
@@ -57,11 +60,25 @@ test("public or wildcard binds, malformed names, ports and paths are refused", (
 
 test("unsafe key permissions and symlinks, including parent symlinks, are refused", () => {
   chmodSync(config.keyPath,0o644);
-  try { expect(() => loadManualTls(config)).toThrow("permissions"); } finally { chmodSync(config.keyPath,0o600); }
+  try { expect(() => loadManualTls(config)).toThrow("Unsafe private key file"); } finally { chmodSync(config.keyPath,0o600); }
+  chmodSync(config.certPath,0o664);
+  try {
+    expect(() => loadManualTls(config)).toThrow("Unsafe certificate chain file");
+    expect(() => loadManualTls(config)).toThrow("0644 or 0600");
+  } finally { chmodSync(config.certPath,0o644); }
+  expect(loadManualTls(config).origin).toBe("https://infomarchy.localhost:8789");
+  const badDir = mkdtempSync(join(dir, "world-"));
+  chmodSync(badDir, 0o775);
+  writeFileSync(join(badDir, "chain.pem"), readFileSync(config.certPath));
+  chmodSync(join(badDir, "chain.pem"), 0o644);
+  try {
+    expect(() => loadManualTls({...config, certPath: join(badDir, "chain.pem")})).toThrow("Untrusted certificate chain directory");
+  } finally { chmodSync(badDir, 0o700); }
   symlinkSync(config.keyPath,join(dir,"key-link"));
   symlinkSync(dir,join(dir,"dir-link"));
   expect(() => loadManualTls({...config,keyPath:join(dir,"key-link")})).toThrow("safely read");
   expect(() => loadManualTls({...config,keyPath:join(dir,"dir-link/server.key")})).toThrow("safely read");
+  expect(() => loadManualTls({...config,keyPath:join(dir,"missing.key")})).toThrow("safely read");
 });
 
 const token = "a".repeat(48);
@@ -119,7 +136,9 @@ for (const useIp of [false,true]) test("a real TLS listener serves trusted HTTPS
   const dash=join(state,"infomarchy/dashboard.json"), saved=JSON.parse(readFileSync(dash,"utf8"));
   saved.manualHttps.fingerprint="00".repeat(32);writeFileSync(dash,JSON.stringify(saved));
   const failed=Bun.spawnSync([process.execPath,join(import.meta.dir,"web-server.ts"),"serve","manual"],{env:{...process.env,XDG_STATE_HOME:state},stdout:"pipe",stderr:"ignore"});
+  expect(failed.exitCode).toBe(1);
   expect(failed.stdout.toString()).toContain("fingerprint mismatch");
+  expect(JSON.parse(readFileSync(join(state,"infomarchy/web.json"),"utf8")).listening).toBe(false);
   const free=Bun.serve({hostname:"127.0.0.1",port,fetch:()=>new Response("")});free.stop(true);
 },12000);
 

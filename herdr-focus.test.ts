@@ -59,6 +59,39 @@ describe("Herdr focus helper", () => {
     expect(ok).toBe(0);
     expect(performance.now() - started).toBeLessThan(1500);
   });
+
+  test("source uses ASCII escapes instead of literal control bytes", () => {
+    const raw = readFileSync(join(import.meta.dir, "herdr-focus.ts"));
+    expect(raw.some(byte => byte === 0x00 || byte === 0x1f || byte === 0x7f)).toBe(false);
+  });
+
+  test("a silent unix socket closes the client connection on timeout", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "infomarchy-herdr-timeout-"));
+    const socketPath = join(dir, "silent.sock");
+    let opened = false;
+    let resolveClosed: () => void = () => {};
+    const closed = new Promise<boolean>(resolve => { resolveClosed = () => resolve(true); });
+    const server = Bun.listen({
+      unix: socketPath,
+      socket: {
+        open() { opened = true; },
+        data() { /* intentionally silent */ },
+        close() { resolveClosed(); },
+      },
+    });
+    try {
+      const started = performance.now();
+      const ok = await sendHerdrRequests(socketPath, herdrFocusRequests("wM", "", ""), 100);
+      expect(ok).toBe(0);
+      expect(opened).toBe(true);
+      expect(performance.now() - started).toBeLessThan(1500);
+      const closedPromptly = await Promise.race([closed, Bun.sleep(1000).then(() => false)]);
+      expect(closedPromptly).toBe(true);
+    } finally {
+      server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("a herdr session is reachable even when its client window is not", () => {

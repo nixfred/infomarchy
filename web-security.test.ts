@@ -4,7 +4,7 @@ import { copyWebLink, handleRequest, parseCidrList, parsePrefsPatch, SECURITY_HE
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { assessTailscale, boundedCommand, portOccupied, tailOrigin } from "./web-tailscale";
+import { assessTailscale, boundedCommand, portOccupied, tailOrigin, TAILSCALE_STATUS_ARGS } from "./web-tailscale";
 
 const token = "a".repeat(48);
 const snapshot = {
@@ -122,6 +122,7 @@ describe("guided Serve setup", () => {
     }
   });
   test("CLI output and execution have finite bounds", async () => {
+    expect(TAILSCALE_STATUS_ARGS).toContain("--peers=false");
     expect(await boundedCommand(["/usr/bin/printf", "small"], 32)).toBe("small");
     expect(await boundedCommand(["/usr/bin/yes"], 32)).toBeNull();
     expect(await boundedCommand(["/usr/bin/sleep", "10"], 32, 30)).toBeNull();
@@ -213,4 +214,102 @@ describe("defense in depth", () => {
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+
+  test("getSnapshot is never called before auth, method, token, redirect, bg or prefs checks pass", () => {
+    let calls = 0;
+    const lazyBase = { ...base, snapshot: undefined, getSnapshot: () => { calls++; return snapshot; } };
+    expect(handleRequest({ ...lazyBase, sourceIp: "8.8.8.8" }).status).toBe(403);
+    expect(handleRequest({ ...lazyBase, host: "evil.example" }).status).toBe(403);
+    expect(handleRequest({ ...lazyBase, origin: "https://evil.example" }).status).toBe(403);
+    expect(handleRequest({ ...lazyBase, pathname: `/t/${"b".repeat(48)}/` }).status).toBe(404);
+    expect(handleRequest({ ...lazyBase, pathname: `/t/${token}/../etc/passwd` }).status).toBe(404);
+    expect(handleRequest({ ...lazyBase, method: "PUT" }).status).toBe(405);
+    expect(handleRequest({ ...lazyBase, contentLength: 9000 }).status).toBe(413);
+    expect(handleRequest({ ...lazyBase, pathname: `/t/${token}` }).status).toBe(308);
+    expect(handleRequest({ ...lazyBase, pathname: `/t/${token}/bg`, background: null }).status).toBe(404);
+    expect(handleRequest({ ...lazyBase, method: "POST", pathname: `/t/${token}/prefs`, origin: base.externalOrigin, contentType: "application/json", body: "{}" }).status).toBe(400);
+    expect(calls).toBe(0);
+    expect(handleRequest(lazyBase).status).toBe(200);
+    expect(calls).toBe(1);
+    expect(handleRequest({ ...lazyBase, pathname: `/t/${token}/snapshot.json` }).status).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  test("malformed Host header over raw TCP never leaks dev stack traces, obeys rate limits, and /t/<token> gets its own bucket and 308 redirect", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "infomarchy-rawtcp-"));
+    const origin = "https://desk.example.ts.net:8788";
+    const listener = join(dir, "listener.ts");
+    writeFileSync(listener, `
+      import { serve } from ${JSON.stringify(join(import.meta.dir, "web-server.ts"))};
+      await serve("tailscale", {
+        inspectTailscale: async () => ({ ok: true, state: "ready", message: "", origin: ${JSON.stringify(origin)} }),
+        startServe: () => Bun.spawn(["/usr/bin/sleep", "60"], { stdout: "ignore", stderr: "ignore" }),
+        serveMappingReady: async () => true,
+      });
+    `);
+    const proc = Bun.spawn([process.execPath, listener], {
+      env: { HOME: dir, XDG_STATE_HOME: dir, INFOMARCHY_WEB_PORT: "0", PATH: "/usr/bin:/bin" },
+      stdout: "pipe", stderr: "ignore",
+    });
+    const rawRequest = async (port: number, payload: string) => {
+      const { createConnection } = await import("node:net");
+      return await new Promise<string>((resolve, reject) => {
+        const sock = createConnection({ host: "127.0.0.1", port }, () => sock.write(payload));
+        let data = "";
+        sock.setEncoding("utf8");
+        sock.on("data", chunk => { data += chunk; });
+        sock.on("end", () => resolve(data));
+        sock.on("error", reject);
+      });
+    };
+    const deadline = setTimeout(() => proc.kill("SIGKILL"), 10000);
+    try {
+      const first = await proc.stdout.getReader().read();
+      const status = JSON.parse(new TextDecoder().decode(first.value).trim());
+      expect(status.ready).toBe(true);
+      const cfg = JSON.parse(readFileSync(join(dir, "infomarchy/web.json"), "utf8"));
+      const liveToken: string = cfg.tokens[0].token;
+
+      // Invalid bare token gets 404 before rate exhaustion.
+      const badBare = await fetch(`http://127.0.0.1:${status.port}/t/${"b".repeat(48)}`, {
+        headers: { Host: "desk.example.ts.net:8788" }, redirect: "manual",
+      });
+      expect(badBare.status).toBe(404);
+
+      // 59 more malformed Host requests fill the 60-req unauthenticated bucket -> all 403, no leakage.
+      const badPayload = "GET / HTTP/1.1\r\nHost: bad host\r\nConnection: close\r\n\r\n";
+      for (let i = 0; i < 59; i++) {
+        const raw = await rawRequest(status.port, badPayload);
+        expect(raw.startsWith("HTTP/1.1 403")).toBe(true);
+        if (i === 0) {
+          expect(raw).not.toContain("web-server.ts");
+          expect(raw).not.toContain(process.cwd());
+          expect(raw.toLowerCase()).toContain("x-content-type-options: nosniff");
+          expect(raw.toLowerCase()).toContain("x-frame-options: deny");
+          expect(raw.toLowerCase()).toContain("cross-origin-resource-policy: same-origin");
+        }
+      }
+      // 61st unauthenticated request is rate-limited (429) with security headers and zero leakage.
+      const limited = await rawRequest(status.port, badPayload);
+      expect(limited.startsWith("HTTP/1.1 429")).toBe(true);
+      expect(limited).not.toContain("web-server.ts");
+      expect(limited).not.toContain(process.cwd());
+      expect(limited.toLowerCase()).toContain("x-frame-options: deny");
+
+      // Authenticated /t/<token> (without trailing slash) uses the per-viewer bucket, not the exhausted
+      // unauthenticated bucket, and returns 308 Permanent Redirect to /t/<token>/.
+      const redir = await fetch(`http://127.0.0.1:${status.port}/t/${liveToken}`, {
+        headers: { Host: "desk.example.ts.net:8788" }, redirect: "manual",
+      });
+      expect(redir.status).toBe(308);
+      expect(redir.headers.get("location")).toBe(`/t/${liveToken}/`);
+      expect(redir.headers.get("x-frame-options")).toBe("DENY");
+      expect(redir.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+    } finally {
+      clearTimeout(deadline);
+      proc.kill("SIGTERM");
+      await proc.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 12000);
 });

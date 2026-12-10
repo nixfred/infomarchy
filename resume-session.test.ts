@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "path";
 import { resumeAgentCommand, terminalResumeCommand, validSessionId } from "./resume-session";
 
 describe("provider-specific session resume", () => {
@@ -41,5 +42,19 @@ describe("background attach", () => {
   test("claude-attach opens the running background session, not a copy", () => {
     expect(_cmd("claude-attach", "2f866b35-c6d5-4204-a546-7d13608ae3ce")).toEqual(["claude", "attach", "2f866b35-c6d5-4204-a546-7d13608ae3ce"]);
     expect(_cmd("claude-attach", "short")).toBeNull();
+  });
+
+  test("exits cleanly on ENOENT when terminal launcher is unavailable", () => {
+    for (const args of [
+      ["claude", "session-123", "/tmp"],
+      ["daemon-attach", "no-mistakes", "/tmp"],
+    ]) {
+      const res = Bun.spawnSync([process.execPath, join(import.meta.dir, "resume-session.ts"), ...args], {
+        env: { HOME: "/home/tester", PATH: "/nonexistent" }, stdout: "pipe", stderr: "pipe",
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr.toString()).toContain("failed to launch terminal");
+      expect(res.stderr.toString()).not.toContain("ENOENT");
+    }
   });
 });

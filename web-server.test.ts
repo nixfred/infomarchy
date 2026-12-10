@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  DEFAULT_CIDRS, displayMount, escapeHtml, fmtBytes, fmtRate, handleRequest, ipAllowed, maskSnapshot,
+  DEFAULT_CIDRS, displayMount, escapeHtml, fmtBytes, fmtRate, handleRequest, hasValidBackgroundImage, ipAllowed, maskSnapshot,
   parseCidr, parseCidrList, parseAsciiQr, parsePrefsPatch, tokensEqual, newToken, ipv4ToInt, wifiLabel,
 } from "./web-server";
 import { LIVE_SCRIPT, obfuscatePrompt, parseDashPrefs, parseThemeColors, providerColorHex, renderPage, renderUsageSection, webSectionEnabled } from "./web-page";
@@ -68,6 +68,17 @@ describe("web mode access control", () => {
     expect(handleRequest({ ...base, pathname: `/t/${token}/../../etc/passwd` }).status).toBe(404);
     expect(handleRequest({ ...base, pathname: `/t/${token}/%2e%2e/` }).status).toBe(404);
     expect(handleRequest({ ...base, contentLength: 9000 }).status).toBe(413);
+  });
+
+  test("bare /t/<token> without trailing slash redirects authenticated GET/HEAD with 308 and rejects bad tokens or hosts", () => {
+    const redir = handleRequest({ ...base, pathname: `/t/${token}` });
+    expect(redir.status).toBe(308);
+    expect(redir.headers["Location"]).toBe(`/t/${token}/`);
+    expect(redir.headers["X-Frame-Options"]).toBe("DENY");
+    expect(handleRequest({ ...base, method: "HEAD", pathname: `/t/${token}` }).status).toBe(308);
+    expect(handleRequest({ ...base, method: "POST", pathname: `/t/${token}` }).status).toBe(405);
+    expect(handleRequest({ ...base, pathname: `/t/${"b".repeat(48)}` }).status).toBe(404);
+    expect(handleRequest({ ...base, host: "evil.example", pathname: `/t/${token}` }).status).toBe(403);
   });
 });
 
@@ -211,6 +222,16 @@ describe("web mode rendering", () => {
     expect(html).not.toContain("#61afef");
     expect(html).not.toContain("#98c379");
     expect(html).not.toContain("#e5c07b");
+
+    // 3-digit #rgb colors must expand to 6-digit #rrggbb so appended CSS alpha suffixes remain valid.
+    const shortTheme = parseThemeColors('background = "#123"\nforeground = "#def"\naccent = "#abc"\ngreen = "#0f8"\nyellow = "#f80"\nred = "#f04"\n');
+    expect(shortTheme.background).toBe("#112233");
+    expect(shortTheme.green).toBe("#00ff88");
+    expect(shortTheme.yellow).toBe("#ff8800");
+    expect(providerColorHex("claude", shortTheme)).toBe("#ff8800");
+    const shortHtml = renderPage(base.snapshot, "/t/" + token + "/", "", parseDashPrefs({}), shortTheme, false);
+    expect(shortHtml).toContain("border-color:#00ff8873;background:#00ff8814");
+    expect(shortHtml).not.toMatch(/border-color:#[0-9a-fA-F]{5}\b/);
   });
 
   test("usage matches the desk: sessions, hasTokenData, per-model meters, status when no bars", () => {
@@ -297,6 +318,18 @@ describe("web mode rendering", () => {
     const poisoned = renderPage(base.snapshot, "/t/" + token + "/", "", parseDashPrefs({}), parseThemeColors(""), true, '1-1" onerror="alert(1)');
     expect(poisoned).toContain('<img class="wall" src="bg" alt="" aria-hidden="true">');
     expect(poisoned).not.toMatch(/<img class="wall"[^>]*onerror/i);
+
+    // Background image probe checks magic bytes so video wallpapers never emit broken <img> 404 loops.
+    const bgDir = mkdtempSync(join(root, "bg-probe-"));
+    const pngFile = join(bgDir, "wall.png");
+    const mp4File = join(bgDir, "wall.mp4");
+    const emptyFile = join(bgDir, "empty.png");
+    writeFileSync(pngFile, png);
+    writeFileSync(mp4File, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]));
+    writeFileSync(emptyFile, Buffer.alloc(0));
+    expect(hasValidBackgroundImage(pngFile)).toBe(true);
+    expect(hasValidBackgroundImage(mp4File)).toBe(false);
+    expect(hasValidBackgroundImage(emptyFile)).toBe(false);
   });
 
   test("parses qrencode ASCII into a square matrix", () => {
