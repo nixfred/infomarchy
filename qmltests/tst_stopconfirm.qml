@@ -16,9 +16,17 @@ Item {
 
   property int kills: 0
   property bool armed: false
-  // Stands in for view.inspectedSession being re-resolved against each new
+  // Stands in for view.inspectedSession (only changes when the user picks
+  // another session or closes the drawer).
+  property var inspectedSession: ({ pid: 1234, project: "infomarchy", stale: false })
+  // Stands in for view.liveInspectedSession being re-resolved against each new
   // snapshot. The real drawer replaces this object every tick.
   property var session: ({ pid: 1234, project: "infomarchy", stale: false })
+
+  Connections {
+    target: root
+    function onInspectedSessionChanged() { root.armed = false }
+  }
 
   Rectangle {
     objectName: "endTag"
@@ -36,7 +44,7 @@ Item {
       objectName: "endClick"
       anchors.fill: parent
       onClicked: {
-        if (root.armed) { root.kills++; root.armed = false }
+        if (root.armed) { root.kills++; root.armed = false; root.inspectedSession = null }
         else root.armed = true
       }
     }
@@ -53,7 +61,12 @@ Item {
     name: "EndProcessNeedsTwoClicks"
     when: windowShown
 
-    function init() { root.kills = 0; root.armed = false }
+    function init() {
+      root.kills = 0
+      root.armed = false
+      root.inspectedSession = ({ pid: 1234, project: "infomarchy", stale: false })
+      root.session = root.inspectedSession
+    }
 
     function test_one_click_only_arms() {
       var tag = findChild(root, "endTag");
@@ -93,6 +106,33 @@ Item {
       wait(4300);
       compare(root.armed, false, "arming must expire so a stray click cannot sit armed");
       compare(root.kills, 0);
+    }
+
+    function test_switching_inspected_session_disarms() {
+      var tag = findChild(root, "endTag");
+      mouseClick(tag);
+      compare(root.armed, true);
+      root.inspectedSession = { pid: 5678, project: "other", stale: false };
+      root.session = root.inspectedSession;
+      compare(root.armed, false, "switching target must disarm");
+      compare(root.kills, 0, "switching target must not kill");
+      mouseClick(tag);
+      compare(root.armed, true, "first click on new session must only arm");
+      compare(root.kills, 0, "first click on new session must not kill");
+    }
+
+    function test_closing_inspector_disarms() {
+      var tag = findChild(root, "endTag");
+      mouseClick(tag);
+      compare(root.armed, true);
+      root.inspectedSession = null;
+      compare(root.armed, false, "closing inspector must disarm");
+      compare(root.kills, 0, "closing inspector must not kill");
+      root.inspectedSession = { pid: 9012, project: "reopened", stale: false };
+      root.session = root.inspectedSession;
+      compare(root.armed, false, "reopening must start disarmed");
+      mouseClick(tag);
+      compare(root.kills, 0, "first click after reopen must not kill");
     }
   }
 }

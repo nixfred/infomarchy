@@ -95,3 +95,91 @@ test("only sections the browser renders get a WEB toggle", async () => {
   for (const id of ["apps", "containers", "fleet", "gitea", "media"]) expect(enabled(id)).toBe(false);
   expect(enabled("usage")).toBe(true);
 });
+
+describe("Manual HTTPS form validation and verification gate (E4-07)", () => {
+  const body = readFileSync(join(import.meta.dir, "SettingsBody.qml"), "utf8");
+  const isPrivateSrc = body.match(/function isPrivateIpv4\(value\) \{[\s\S]*?\n  \}/)![0];
+  const validateSrc = body.match(/function validateManualDraft\(draft\) \{[\s\S]*?\n  \}/)![0];
+  const validateManualDraft = Function(`${isPrivateSrc}\n${validateSrc}\nreturn validateManualDraft`)();
+  const valid = {
+    hostname: "  Desk.Home.Arpa  ",
+    bind: " 127.0.0.1 ",
+    port: " 8789 ",
+    certPath: " /etc/infomarchy/chain.pem ",
+    keyPath: " /etc/infomarchy/server.key ",
+    fingerprint: " " + Array.from({ length: 32 }, () => "AB").join(":") + " ",
+  };
+
+  test("trims and accepts valid Manual HTTPS config, and rejects invalid inputs without saving", () => {
+    const ok = validateManualDraft(valid);
+    expect(ok.ok).toBe(true);
+    expect(ok.config).toEqual({
+      hostname: "desk.home.arpa",
+      bind: "127.0.0.1",
+      port: 8789,
+      certPath: "/etc/infomarchy/chain.pem",
+      keyPath: "/etc/infomarchy/server.key",
+      fingerprint: "ab".repeat(32),
+    });
+    expect(validateManualDraft({ ...valid, hostname: "192.168.1.50" }).ok).toBe(true);
+    for (const bad of [
+      { ...valid, hostname: "" },
+      { ...valid, hostname: "8.8.8.8" },
+      { ...valid, hostname: "https://desk.home.arpa" },
+      { ...valid, bind: "0.0.0.0" },
+      { ...valid, bind: "8.8.8.8" },
+      { ...valid, port: "443" },
+      { ...valid, port: "65536" },
+      { ...valid, port: "8789.5" },
+      { ...valid, certPath: "relative.pem" },
+      { ...valid, keyPath: "/etc/../server.key" },
+      { ...valid, fingerprint: "deadbeef" },
+    ]) {
+      expect(validateManualDraft(bad).ok).toBe(false);
+    }
+    // Invalid input must leave manualDirty untouched and never call setManualHttps.
+    const saveSrc = body.match(/function saveManual\(\) \{[\s\S]*?\n  \}/)![0];
+    expect(saveSrc).toContain("if (!checked.ok)");
+    expect(saveSrc.indexOf("if (!checked.ok)")).toBeLessThan(saveSrc.indexOf("settings.setManualHttps"));
+  });
+
+  test("Manual HTTPS CONFIGURE & ENABLE requires manualVerified and routes through toggleWebChecked", () => {
+    expect(body).toContain("property bool manualVerified: false");
+    expect(body).toContain('root.settings.webAccessMode === "manual" ? (!root.manualDirty && root.manualVerified) : root.tailReady');
+    expect(body).toContain("onClicked: root.settings.toggleWebChecked()");
+    expect(body).not.toContain("toggleWebEnabled()");
+    // manualCheck falls back when stdout emits no JSON.
+    const checkBlock = body.slice(body.indexOf("id: manualCheck"), body.indexOf("function plain("));
+    expect(checkBlock).toContain("onExited: function(code)");
+    expect(checkBlock).toContain("if (!manualCheck.responded)");
+  });
+});
+
+describe("web helper process isolation and error handling (E4-18)", () => {
+  const body = readFileSync(join(import.meta.dir, "SettingsBody.qml"), "utf8");
+
+  test("setWebCidrs uses its own webCidrsProc instead of reusing webDisable", () => {
+    expect(service).toContain("id: webCidrsProc");
+    const fn = service.match(/function setWebCidrs\(v: string\): void \{[\s\S]*?\n    \}/)![0];
+    expect(fn).toContain("webCidrsProc");
+    expect(fn).not.toContain("webDisable");
+  });
+
+  test("token and CIDR actions inspect exit code and stdout JSON and preserve drafts on failure", () => {
+    const finishSrc = body.match(/function finishAction\(result, exitCode, fallbackError\) \{[\s\S]*?\n  \}/)![0];
+    const box = { statusText: "", plain: (s: unknown) => String(s || "") };
+    const finish = Function("root", `return (${finishSrc})`)(box);
+    expect(finish({ ok: true }, 0, "Failed")).toBe(true);
+    expect(box.statusText).toBe("");
+    expect(finish({ ok: false, reason: "last-token" }, 1, "Could not revoke")).toBe(false);
+    expect(box.statusText).toBe("Could not revoke (last-token).");
+    expect(finish(null, 1, "Could not add CIDR")).toBe(false);
+    expect(box.statusText).toBe("Could not add CIDR.");
+    for (const id of ["addTokenProc", "revokeProc", "addCidrProc", "dropCidrProc"]) {
+      const idx = body.indexOf(`id: ${id}`);
+      const block = body.slice(idx, body.indexOf("\n  }", idx) + 4);
+      expect(block, id).toContain("stdout: SplitParser");
+      expect(block, id).toContain("root.finishAction(");
+    }
+  });
+});

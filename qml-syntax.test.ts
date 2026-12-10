@@ -12,8 +12,16 @@ import { join } from "path";
 // already has. Only `[syntax]` findings are gated: those are parse errors and
 // are true regardless of imports. Type and binding warnings need the full
 // Quickshell type registry to be meaningful and are deliberately not asserted.
-const QMLLINT = ["/usr/lib/qt6/bin/qmllint", "/usr/bin/qmllint", "/usr/lib/qt6/bin/qmllint6"]
-  .find(path => existsSync(path)) || "";
+const QMLLINT = [
+  Bun.which("qmllint"),
+  Bun.which("qmllint6"),
+  "/usr/lib/qt6/bin/qmllint",
+  "/usr/bin/qmllint",
+  "/usr/lib/qt6/bin/qmllint6",
+  "/usr/bin/qmllint6",
+  "/usr/lib/x86_64-linux-gnu/qt6/bin/qmllint",
+  "/usr/lib/aarch64-linux-gnu/qt6/bin/qmllint",
+].find((path): path is string => !!path && existsSync(path)) || "";
 
 const files = readdirSync(import.meta.dir).filter(name => name.endsWith(".qml")).sort();
 

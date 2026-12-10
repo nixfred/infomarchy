@@ -15,7 +15,16 @@ import { join } from "path";
 // qmllint the other gates use, so requiring it adds no dependency. The fixture
 // lives under qmltests/ so the two directory-scanning gates do not have to
 // carry a ceiling for a file that is not part of the plugin.
-const RUNNER = ["/usr/lib/qt6/bin/qmltestrunner", "/usr/bin/qmltestrunner"].find(path => existsSync(path)) || "";
+const RUNNER = [
+  Bun.which("qmltestrunner"),
+  Bun.which("qmltestrunner6"),
+  "/usr/lib/qt6/bin/qmltestrunner",
+  "/usr/bin/qmltestrunner",
+  "/usr/lib/qt6/bin/qmltestrunner6",
+  "/usr/bin/qmltestrunner6",
+  "/usr/lib/x86_64-linux-gnu/qt6/bin/qmltestrunner",
+  "/usr/lib/aarch64-linux-gnu/qt6/bin/qmltestrunner",
+].find((path): path is string => !!path && existsSync(path)) || "";
 const FIXTURE = join(import.meta.dir, "qmltests", "tst_cardstacking.qml");
 const view = readFileSync(join(import.meta.dir, "InfoView.qml"), "utf8");
 
@@ -39,7 +48,7 @@ describe("a control on a session card is actually clickable", () => {
 
   test("synthetic clicks land where they should", () => {
     const result = Bun.spawnSync([RUNNER, "-input", FIXTURE], {
-      env: { ...process.env, QT_QPA_PLATFORM: "offscreen" },
+      env: { ...process.env, QT_QPA_PLATFORM: "offscreen", QT_QUICK_BACKEND: "software" },
     });
     const output = result.stdout.toString() + result.stderr.toString();
     expect(output, output).toContain("test_an_inner_control_receives_its_own_click()");

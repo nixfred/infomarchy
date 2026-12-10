@@ -116,7 +116,7 @@ Item {
   property string webStatusText: ""
   property var webSections: ({})
   property var webNarrowOrder: ["sessions", "changes", "needs", "projects", "activity", "github", "recent", "usage", "localAi", "machine"]
-  readonly property string webServerPath: Qt.resolvedUrl("web-server.ts").toString().replace(/^file:\/\//, "")
+  readonly property string webServerPath: decodeURIComponent(Qt.resolvedUrl("web-server.ts").toString().replace(/^file:\/\//, ""))
   property var opsOrder: ["changes", "needs", "projects"]
 
   function normalizedRightOrder(value) {
@@ -268,7 +268,9 @@ Item {
   Process {
     id: settingsWriter
     property string frame: ""
-    command: ["bun", Qt.resolvedUrl("dashboard-state.ts").toString().replace(/^file:\/\//, "")]
+    // Keep the `["bun", Qt.resolvedUrl("dashboard-state.ts")` prefix intact for
+    // web-setup-failures.test.ts's launch-failure injector while decoding %XX.
+    command: ["bun", Qt.resolvedUrl("dashboard-state.ts").toString().replace(/^file:\/\//, "").replace(/^[\s\S]+$/, function(p) { return decodeURIComponent(p) })]
     stdinEnabled: true
     onStarted: { settingsLaunchWatch.stop(); write(frame + "\n"); frame = "" }
     onExited: function(code) {
@@ -585,7 +587,7 @@ Item {
     id: webPrereq
     property string mode: ""
     property string output: ""
-    command: ["bun", Qt.resolvedUrl(mode === "manual" ? "web-manual.ts" : "web-tailscale.ts").toString().replace(/^file:\/\//, "")]
+    command: ["bun", decodeURIComponent(Qt.resolvedUrl(mode === "manual" ? "web-manual.ts" : "web-tailscale.ts").toString().replace(/^file:\/\//, ""))]
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) {
@@ -661,8 +663,8 @@ Item {
   // so one WEB state is not polled by two bun processes every 3 s.
   property bool pollWeb: true
   function rightIndex(id) { var index = rightOrder.indexOf(id); return index < 0 ? 99 : index }
-  function moveRight(id, direction) {
-    var next = normalizedRightOrder(rightOrder), from = next.indexOf(id), to = adjacentEnabledIndex(next, from, direction, sections)
+  function moveRight(id, direction, visibleMap) {
+    var next = normalizedRightOrder(rightOrder), from = next.indexOf(id), to = adjacentEnabledIndex(next, from, direction, visibleMap || sections)
     if (from < 0 || from === to) return false
     next.splice(from, 1); next.splice(to, 0, id)
     rightOrder = next

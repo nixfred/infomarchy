@@ -70,10 +70,19 @@ describe("the desk binding tracks the bar after load", () => {
   });
 
   test("qmltestrunner covers a bar that moves after the binding exists", () => {
-    const runner = ["/usr/lib/qt6/bin/qmltestrunner", "/usr/bin/qmltestrunner"].find(path => existsSync(path)) || "";
+    const runner = [
+      Bun.which("qmltestrunner"),
+      Bun.which("qmltestrunner6"),
+      "/usr/lib/qt6/bin/qmltestrunner",
+      "/usr/bin/qmltestrunner",
+      "/usr/lib/qt6/bin/qmltestrunner6",
+      "/usr/bin/qmltestrunner6",
+      "/usr/lib/x86_64-linux-gnu/qt6/bin/qmltestrunner",
+      "/usr/lib/aarch64-linux-gnu/qt6/bin/qmltestrunner",
+    ].find((path): path is string => !!path && existsSync(path)) || "";
     expect(runner, "install qt6-declarative for qmltestrunner").not.toBe("");
     const result = Bun.spawnSync([runner, "-input", join(import.meta.dir, "qmltests", "tst_bar_insets.qml")], {
-      env: { ...process.env, QT_QPA_PLATFORM: "offscreen" },
+      env: { ...process.env, QT_QPA_PLATFORM: "offscreen", QT_QUICK_BACKEND: "software" },
     });
     const output = result.stdout.toString() + result.stderr.toString();
     expect(output, output).toContain("test_a_bar_moved_after_load_moves_the_inset()");

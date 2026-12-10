@@ -11,6 +11,7 @@ Item {
   id: root
   required property InfoModel desk
   property bool interactive: true
+  property bool keyboardAvailable: true
   property bool privacyMode: false
   readonly property bool masked: root.privacyMode || root.desk.demoMode
   onMaskedChanged: { root.apps = []; root.logText = ""; root.selectedLog = ""; root.cancelForm(); root.feedback = ""; root.error = ""; root.refresh() }
@@ -160,7 +161,9 @@ Item {
       font.family: Style.resolvedFontFamily
       font.pixelSize: root.captionSize
       clip: true
-      selectByMouse: true
+      enabled: root.keyboardAvailable
+      readOnly: !root.keyboardAvailable
+      selectByMouse: root.keyboardAvailable
       maximumLength: 1024
       Label { anchors.fill: parent; text: field.placeholder; visible: input.text === ""; opacity: 0.5 }
     }
@@ -178,6 +181,7 @@ Item {
       visible: root.registering && !root.masked
       Layout.fillWidth: true
       spacing: root.gapSmall
+      Label { Layout.fillWidth: true; visible: !root.keyboardAvailable; text: "Open SUPER+D overlay to type in text fields"; color: root.desk.yellow }
       Label { Layout.fillWidth: true; visible: root.editingId !== ""; text: "Editing " + root.editingId + " · ID stays the same"; opacity: 0.75 }
       RowLayout {
         Layout.fillWidth: true
@@ -221,7 +225,7 @@ Item {
             RowLayout {
               Layout.fillWidth: true
               Label { Layout.fillWidth: true; font.bold: true; font.pixelSize: root.bodySize; text: tile.modelData.name }
-              Label { text: root.busyId === tile.modelData.id ? "WORKING…" : tile.modelData.state.toUpperCase(); color: root.tone(tile.modelData.state) }
+              Label { text: root.busyId === tile.modelData.id ? "WORKING…" : String(tile.modelData.state || "").toUpperCase(); color: root.tone(tile.modelData.state) }
             }
             Label { Layout.fillWidth: true; text: tile.modelData.url + " · " + tile.modelData.branch + " · " + (tile.modelData.changes ? tile.modelData.changes + " changed" : "clean") + " · " + (tile.modelData.autostart ? "starts at login" : "on demand"); opacity: 0.75 }
             Label { Layout.fillWidth: true; text: tile.modelData.path; opacity: 0.55 }

@@ -70,7 +70,7 @@ describe("interactive information modules", () => {
     expect(settings).toContain("property string ollamaHost: \"\"");
     expect(settings).toContain("function setOllamaHost");
     expect(settings).toContain("function normalizeOllamaHost");
-    expect(model).toContain('ollamaControlPath: Qt.resolvedUrl("ollama-control.ts")');
+    expect(model).toContain('ollamaControlPath: decodeURIComponent(Qt.resolvedUrl("ollama-control.ts")');
     expect(model).toContain("ollamaProcess.pendingFrame");
     expect(model).toContain("write(JSON.stringify(pendingFrame)");
     expect(model).toContain("environment: root.ollamaHost !== \"\" ? ({ OLLAMA_HOST: root.ollamaHost }) : ({})");
@@ -131,7 +131,7 @@ describe("multiplexer-aware focus", () => {
     expect(view).toContain("else if (view.desk.focusSession(sc.modelData)) view.navigated()");
     expect(model).toContain("function focusBoomuxShell(host)");
     expect(model).toContain('["boomux", "open", shell]');
-    expect(view).toContain("view.desk.focusSession(item); view.navigated(); return true");
+    expect(view).toContain("if (view.desk.focusSession(item)) { view.navigated(); return true }");
     expect(view).toContain("view.desk.focusSession(sessionInspector.session)");
   });
 });
@@ -160,7 +160,8 @@ describe("a video wallpaper is OWE's, and the desk steps aside for it", () => {
   test("each surface is handed only its own kind of file", () => {
     expect(wallpaper).toContain("readonly property bool videoBackground: root.isVideo(root.background)");
     expect(overlay).toContain("readonly property bool videoBackground: root.isVideo(root.background)");
-    expect(wallpaper).toContain('source: root.videoBackground ? "" : root.imageUrl(root.background)');
+    expect(wallpaper).toContain('source: root.passthrough ? "" : root.imageUrl(root.background)');
+    expect(wallpaper).toContain('playing: !root.passthrough && !panel.fullscreenHere');
     expect(overlay).toContain('source: root.videoBackground ? "" : Util.fileUrl(root.background)');
   });
 
@@ -214,7 +215,7 @@ describe("wallpaper passthrough is opt-in (#43)", () => {
     expect(wallpaper).toContain("color: root.passthrough ? \"transparent\" : infoModel.themeBackground");
     expect(wallpaper).toContain("WlrLayershell.layer: root.raised ? WlrLayer.Bottom : WlrLayer.Background");
     expect(wallpaper).toContain("visible: !root.passthrough");
-    expect(wallpaper).toContain("visible: dashboardSettings.ready && root.passthrough && dashboardSettings.dashboardVisible");
+    expect(wallpaper).toContain("visible: root.passthrough && panel.cardsShownHere");
     expect(wallpaper).toContain("opacity: Math.max(0, Math.min(1, 1 - root.wallpaperOpacity))");
   });
 
@@ -224,7 +225,7 @@ describe("wallpaper passthrough is opt-in (#43)", () => {
     expect(settings).toMatch(/catch \(e\) \{[\s\S]*?wallpaperPassthrough = false/);
     // With the flag off, every branch pinned above reduces to the original value;
     // the surface only waits for settings so a saved flag picks the right layer.
-    expect(wallpaper).toContain("visible: dashboardSettings.ready && !remapGuard.remapping && !(root.passthrough && !dashboardSettings.dashboardVisible)");
+    expect(wallpaper).toContain("visible: dashboardSettings.ready && !remapGuard.remapping && !(root.passthrough && !panel.cardsShownHere)");
   });
 });
 
@@ -241,15 +242,18 @@ describe("OWE can suspend the desk instead of disabling the plugin", () => {
   test("an intro keeps the cards on screen: passthrough, with the usual tint", () => {
     expect(wallpaper).toContain("readonly property bool introActive: root.suspended && !root.videoBackground");
     expect(wallpaper).toContain("readonly property bool passthrough: dashboardSettings.wallpaperPassthrough || root.videoBackground || root.suspended || root.coverUp");
-    expect(wallpaper).toContain("visible: dashboardSettings.ready && root.passthrough && dashboardSettings.dashboardVisible\n");
+    expect(wallpaper).toContain("visible: root.passthrough && panel.cardsShownHere\n");
   });
   // The shell maps its intro cover above the desk about a second before it
   // closes it again. Hyprland's layer events are the only notice a third-party
   // plugin gets, and the plugin's own maps and unmaps raise the same events.
-  test("the desk goes up for the shell's intro cover and comes down when it closes", () => {
-    expect(wallpaper).toMatch(/function onRawEvent\(event\) \{\s*if \(event\.data !== "omarchy-background" \|\| ownMapGuard\.running\) return\s*if \(event\.name === "openlayer"\) \{\s*root\.coverUp = true\s*coverTimeout\.restart\(\)\s*\} else if \(event\.name === "closelayer" && root\.coverUp\) \{\s*root\.coverUp = false\s*coverTimeout\.stop\(\)/);
-    expect(wallpaper).toContain("onVisibleChanged: root.noteOwnMap()");
-    expect(wallpaper).toContain("Timer { id: coverTimeout; interval: 10000; onTriggered: root.coverUp = false }");
+  test("the desk goes up for the shell's intro cover and comes down when all covers close", () => {
+    expect(wallpaper).toContain("property int coverCount: 0");
+    expect(wallpaper).toContain("readonly property bool coverUp: coverCount > 0");
+    expect(wallpaper).toContain("function handleLayerEvent(name, data)");
+    expect(wallpaper).toContain("function onRawEvent(event) { root.handleLayerEvent(event.name, event.data) }");
+    expect(wallpaper).toContain("onVisibleChanged: root.noteOwnMap(visible)");
+    expect(wallpaper).toContain("Timer { id: coverTimeout; interval: 10000; onTriggered: root.coverCount = 0 }");
     expect(wallpaper).toContain("Timer { id: ownMapGuard; interval: 5000; running: true }");
   });
   test("what the desk paints and which layer it sits on are decided separately", () => {
@@ -447,7 +451,7 @@ describe("containers card", () => {
     expect(view).toContain('view.desk.controlContainer(item.running ? "stop" : "start", item.name)');
     expect(view).toContain("readonly property int visibleLimit: 8");
     expect(view).toContain('visible: view.sectionEnabled("usage") || view.sectionEnabled("localAi") || view.sectionEnabled("machine") || view.sectionEnabled("media") || view.sectionEnabled("containers")');
-    expect(model).toContain('containerControlPath: Qt.resolvedUrl("container-control.ts")');
+    expect(model).toContain('containerControlPath: decodeURIComponent(Qt.resolvedUrl("container-control.ts")');
     expect(model).toContain("containerProcess.pendingFrame");
     expect(model).toContain('["start", "stop"].indexOf(operation)');
     expect(view).toContain("lit: !!modelData.running");
@@ -468,7 +472,7 @@ describe("LOCAL AI rows stay inside the card body", () => {
   test("the live geometry report is exposed over IPC for measuring, not guessing", () => {
     expect(view).toContain("function geometryReport(): string");
     const service = readFileSync(join(import.meta.dir, "Infomarchy.qml"), "utf8");
-    expect(service).toContain("function geometry(): string { return root.deskView ? root.deskView.geometryReport() : \"{}\" }");
+    expect(service).toContain('function geometry(): string { var v = root.activeDeskView(); return v ? v.geometryReport() : "{}" }');
   });
 });
 
@@ -498,8 +502,9 @@ describe("the desk can be pinned to one workspace", () => {
 
   test("the gate hides the cards, never the wallpaper", () => {
     // Hiding the PanelWindow would take the wallpaper with it and leave every
-    // other workspace on the flat theme colour. The gate belongs on the view.
-    expect(service).toContain("visible: dashboardSettings.ready && dashboardSettings.dashboardVisible && panel.deskWorkspaceMatches");
+    // other workspace on the flat theme colour. The gate belongs on cardsShownHere.
+    expect(service).toContain("readonly property bool cardsShownHere: dashboardSettings.ready && dashboardSettings.dashboardVisible && panel.deskWorkspaceMatches");
+    expect(service).toContain("visible: panel.cardsShownHere");
     expect(service).not.toMatch(/visible: !remapGuard\.remapping && .*deskWorkspace/);
   });
 
@@ -810,7 +815,7 @@ describe("github activity heatmap", () => {
     expect(view).toContain("cells: view.github.cells || []");
     expect(view).toContain("kindFiltersCells: true");
     expect(view).toContain("showRepos: true");
-    expect(view).toContain('kinds: ["claude", "codex", "grok", "hermes", "opencode", "pi", "omp", "muse", "cursor", "gemini", "ollama"]');
+    expect(view).toContain('kinds: ["claude", "kimi", "codex", "grok", "hermes", "opencode", "pi", "omp", "muse", "cursor", "gemini", "ollama"]');
   });
 
   test("explains every GitHub feed state and keeps the AI activity filter wiring intact", () => {
@@ -1289,7 +1294,7 @@ describe("external roster presentation", () => {
     // reaches an agent — a remote agent has no window on this machine.
     expect(card.match(/MouseArea/g)).toHaveLength(1);
     expect(card).toContain("enabled: view.interactive && !!remoteRosterCard.roster.workspace");
-    expect(card).toContain("onClicked: view.desk.focusWorkspace(remoteRosterCard.roster.workspace)");
+    expect(card).toContain("onClicked: { if (view.desk.focusWorkspace(remoteRosterCard.roster.workspace)) view.navigated() }");
     expect(card).toContain('(roster.workspace ? " · click to open" : "")');
     const guard = model.match(/function focusWorkspace\(workspace\)[\s\S]*?\n  \}/)![0];
     expect(guard).toContain("if (!/^[1-9][0-9]?$/.test(ws)) return");
@@ -1325,7 +1330,7 @@ describe("external roster presentation", () => {
       const dense = evaluate(expr(/readonly property bool dense: (.+)/), v);
       const targetColumns = evaluate(view.match(/readonly property int targetColumns: ([\s\S]*?)\n            \/\//)![1], v, { dense });
       const minimumCardWidth = evaluate(expr(/minimumCardWidth: (.+)/), v, { dense });
-      const width = evaluate(expr(/Layout.maximumWidth: (view.width - view.rightColumnWidth[^\n]+)/), { ...v, rightColumnWidth });
+      const width = evaluate(expr(/Layout.maximumWidth: (rightColumn\.visible \? [^\n]+)/), { ...v, rightColumnWidth }, { rightColumn: { visible: true } });
       const fittedCardWidth = evaluate(expr(/fittedCardWidth: (.+)/), v, { width, spacing: 12, targetColumns });
       const recent = left.slice(left.indexOf("// ---- recent prompts"));
       return { targetColumns, minimumCardWidth, fittedCardWidth,
@@ -1344,9 +1349,9 @@ describe("external roster presentation", () => {
 
 describe("background work stays off while the desk is hidden", () => {
   const read = (n: string) => require("fs").readFileSync(require("path").join(import.meta.dir, n), "utf8");
-  test("the hymission poll runs only while the dashboard is visible", () => {
+  test("the hymission poll runs only while the dashboard is visible on this workspace", () => {
     const qml = read("Infomarchy.qml");
-    expect(qml).toContain("running: dashboardSettings.ready && dashboardSettings.dashboardVisible\n        repeat: true\n        onTriggered: if (!stageStateProc.running)");
+    expect(qml).toContain("running: panel.cardsShownHere\n        repeat: true\n        onTriggered: if (!stageStateProc.running)");
   });
   test("the closed overlay does not poll web status", () => {
     expect(read("Overlay.qml")).toContain("InfoSettings { id: dashboardSettings; pollWeb: root.opened }");
@@ -1463,6 +1468,357 @@ describe("pulsing costs a tenth of the frames, not a frame per vsync", () => {
     expect(view).toContain("opacity: card.glow && card.visible ? view.wave(2400, 0.12, 0.42) : 0.42");
     expect(view).toContain("opacity: sectionChip.needsAttention && sectionChip.visible ? view.wave(2400, 0.72, 1) : 1");
     expect(view).toContain("opacity: sc.busy && sc.visible ? view.wave(1400, 1, 0.2) : 1");
+  });
+});
+
+describe("E4-02: InfoModel.canResume matches resume-session.ts RESUME_COMMANDS", () => {
+  test("supported provider list has exact parity with RESUME_COMMANDS", async () => {
+    const resumeMod = await import("./resume-session");
+    const resumeSource = readFileSync(join(import.meta.dir, "resume-session.ts"), "utf8");
+    const resumeKeys = (resumeMod as any).RESUME_COMMANDS
+      ? Object.keys((resumeMod as any).RESUME_COMMANDS)
+      : [...resumeSource.match(/const RESUME_COMMANDS[\s\S]*?=\s*\{([\s\S]*?)\n\};/)![1]
+          .matchAll(/^\s*(?:"([a-z0-9-]+)"|([a-z0-9-]+)):\s*id\s*=>/gm)]
+          .map(m => m[1] || m[2]);
+    const canResumeSrc = model.match(/function canResume\(provider, sessionId\) \{[\s\S]*?\n  \}/)![0];
+    const supported = JSON.parse(canResumeSrc.match(/var supported = (\[[^\]]+\])/)![1]) as string[];
+    expect([...supported].sort()).toEqual([...resumeKeys].sort());
+    const canResume = Function(`return (${canResumeSrc})`)();
+    for (const provider of resumeKeys) {
+      expect(canResume(provider, "sess_12345678"), provider).toBe(true);
+      expect(resumeMod.resumeAgentCommand(provider, "sess_12345678"), provider).not.toBeNull();
+    }
+    expect(canResume("unknown-agent", "sess_12345678")).toBe(false);
+  });
+});
+
+describe("E4-03: pinned workspace gates dimming, tint, stage poll, passthrough and cards", () => {
+  test("all five panel bindings gate on panel.cardsShownHere (which includes deskWorkspaceMatches)", () => {
+    expect(service).toContain("readonly property bool cardsShownHere: dashboardSettings.ready && dashboardSettings.dashboardVisible && panel.deskWorkspaceMatches");
+    expect(service).toContain("visible: dashboardSettings.ready && !remapGuard.remapping && !(root.passthrough && !panel.cardsShownHere)");
+    expect(service).toContain("running: panel.cardsShownHere");
+    expect(service).toContain("opacity: panel.cardsShownHere ? root.wallpaperOpacity : 1.0");
+    expect(service).toContain("visible: root.passthrough && panel.cardsShownHere");
+    expect(service).toContain("visible: panel.cardsShownHere");
+  });
+});
+
+describe("E4-04: quiet-hidden empty state renders when sortedSessions is empty", () => {
+  test("empty state gates on sortedSessions.length === 0 instead of sessions.length === 0", () => {
+    const emptyBlock = view.slice(view.indexOf("visible: view.sortedSessions.length === 0"), view.indexOf('"collecting…"') + 20);
+    expect(emptyBlock).toContain("view.hiddenQuietCount > 0");
+    expect(view).not.toContain("visible: view.sessions.length === 0");
+  });
+});
+
+describe("E4-05: keyboardless wallpaper disables text inputs and shows overlay hint", () => {
+  const settingsBody = readFileSync(join(import.meta.dir, "SettingsBody.qml"), "utf8");
+  const apps = readFileSync(join(import.meta.dir, "Apps.qml"), "utf8");
+
+  test("InfoView plumbs keyboardAvailable into SettingsBody and Apps", () => {
+    const appsBlock = view.slice(view.indexOf("Apps {"), view.indexOf("}", view.indexOf("Apps {")));
+    expect(appsBlock).toContain("keyboardAvailable: view.keyboardAvailable");
+    const sbBlock = view.slice(view.indexOf("SettingsBody {"), view.indexOf("}", view.indexOf("SettingsBody {")));
+    expect(sbBlock).toContain("keyboardAvailable: view.keyboardAvailable");
+  });
+
+  test("SettingsBody and Apps default keyboardAvailable true, show hint, and disable inputs when false", () => {
+    for (const [name, src] of [["SettingsBody.qml", settingsBody], ["Apps.qml", apps]] as const) {
+      expect(src, name).toContain("property bool keyboardAvailable: true");
+      expect(src, name).toContain("Open SUPER+D overlay to type in text fields");
+      expect(src, name).toContain("enabled: root.keyboardAvailable");
+      expect(src, name).toContain("readOnly: !root.keyboardAvailable");
+    }
+  });
+});
+
+describe("E4-06: overlay focus restoration, ESC order, modal backdrops, mutual exclusion and hotkey gating", () => {
+  test("Overlay restores focus on modal close, clears modals on overlay close, orders ESC, and gates hotkeys", () => {
+    expect(overlay).toContain("onOverlayOpenedChanged: if (!overlayOpened) infoView.closeModals()");
+    expect(overlay).toContain("onModalOpenChanged: if (!modalOpen && panel.overlayOpened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })");
+    const esc = overlay.match(/Keys\.onEscapePressed: \{[^\n]+\}/)![0];
+    expect(esc.indexOf("infoView.selectedPrompt")).toBeLessThan(esc.indexOf("infoView.liveInspectedSession"));
+    expect(esc.indexOf("infoView.liveInspectedSession")).toBeLessThan(esc.indexOf("infoView.settingsOpen"));
+    expect(esc.indexOf("infoView.settingsOpen")).toBeLessThan(esc.indexOf("infoView.aboutOpen"));
+    expect(esc.indexOf("infoView.aboutOpen")).toBeLessThan(esc.indexOf("root.close()"));
+    expect(overlay).toContain("if (!dashboardSettings.dashboardVisible || infoView.settingsOpen || infoView.aboutOpen || infoView.liveInspectedSession || infoView.selectedPrompt) return");
+  });
+
+  test("sessionInspector and promptDrawer have click-outside backdrops, consistent z-order, and mutual exclusion", () => {
+    expect(view).toContain("onAboutOpenChanged: if (aboutOpen) { settingsOpen = false; inspectedSession = null; selectedPrompt = null }");
+    expect(view).toContain("onSettingsOpenChanged: if (settingsOpen) { aboutOpen = false; inspectedSession = null; selectedPrompt = null }");
+    expect(view).toContain("onInspectedSessionChanged: if (inspectedSession) { settingsOpen = false; aboutOpen = false; selectedPrompt = null }");
+    expect(view).toContain("onSelectedPromptChanged: if (selectedPrompt) { settingsOpen = false; aboutOpen = false; inspectedSession = null }");
+    expect(view).toContain("readonly property bool modalOpen: settingsOpen || aboutOpen || !!liveInspectedSession || !!selectedPrompt");
+    expect(view).toContain("visible: sessionInspector.visible && view.interactive");
+    expect(view).toContain("visible: promptDrawer.visible && view.interactive");
+    expect(view).toContain("id: sessionInspector\n    z: 101");
+    expect(view).toContain("id: promptDrawer\n    z: 101");
+  });
+});
+
+describe("E4-08: monitor hotplug deskViews and overlay openSettings", () => {
+  test("Infomarchy tracks live deskViews and prefers a visible output", () => {
+    const reg = service.match(/function registerDeskView\(v\) \{[\s\S]*?\n  \}/)![0];
+    const unreg = service.match(/function unregisterDeskView\(v\) \{[\s\S]*?\n  \}/)![0];
+    const active = service.match(/function activeDeskView\(\) \{[\s\S]*?\n  \}/)![0];
+    const tracker = Function(`
+      var deskViews = []
+      ${reg}
+      ${unreg}
+      ${active}
+      return { registerDeskView, unregisterDeskView, activeDeskView, get: () => deskViews }
+    `)();
+    const a = { id: "a", visible: false }, b = { id: "b", visible: true };
+    tracker.registerDeskView(a);
+    tracker.registerDeskView(b);
+    expect(tracker.activeDeskView()).toBe(b);
+    tracker.unregisterDeskView(b);
+    expect(tracker.activeDeskView()).toBe(a);
+    tracker.unregisterDeskView(a);
+    expect(tracker.activeDeskView()).toBeNull();
+    expect(service).toContain("Component.onCompleted: root.registerDeskView(this)");
+    expect(service).toContain("Component.onDestruction: root.unregisterDeskView(this)");
+  });
+
+  test("Overlay openSettings opens the overlay before incrementing settingsRequest", () => {
+    const fn = overlay.match(/function openSettings\(\) \{[^\n]+\}/)![0];
+    expect(fn.indexOf("if (!opened) open()")).toBeGreaterThan(-1);
+    expect(fn.indexOf("if (!opened) open()")).toBeLessThan(fn.indexOf("settingsRequest = settingsRequest + 1"));
+  });
+});
+
+describe("E4-09: privacy mode closes notification, host, path, remote-line and preview leaks", () => {
+  test("notificationBody redacts topics, home paths and user@host under privacy mode", () => {
+    const fnSrc = service.match(/function notificationBody\(event, privacy\) \{[\s\S]*?\n  \}/)![0];
+    const infoModel = { plainText: (v: unknown) => String(v || ""), providerLabel: (p: unknown) => String(p || "") ? "Claude" : "" };
+    const notificationBody = Function("infoModel", `return (${fnSrc})`)(infoModel);
+    expect(notificationBody({ provider: "claude", body: "infomarchy · secret prompt topic" }, true)).toBe("infomarchy");
+    expect(notificationBody({ provider: "claude", body: "/home/alice/secret · details" }, true)).toBe("~/secret");
+    expect(notificationBody({ provider: "claude", body: "/home/alice · details" }, true)).toBe("Claude session");
+    expect(notificationBody({ provider: "claude", body: "alice@laptop · details" }, true)).toBe("user@host");
+    expect(notificationBody({ provider: "claude", body: "infomarchy · secret prompt topic" }, false)).toBe("infomarchy · secret prompt topic");
+    expect(service).toContain("var body = root.notificationBody(event, dashboardSettings.privacyMode)");
+  });
+
+  test("InfoView masks ollamaHost, remote lastLine, recent project, change/project fallbacks, and in-flight previews", () => {
+    expect(view).toContain('!view.privacyMode && view.settings.ollamaHost');
+    expect(view).toContain("view.displayPrompt(modelData.lastLine)");
+    expect(view).toContain('view.displayPath(ri.modelData.project || "").replace(/^.*\\//, "")');
+    expect(view).toContain("changeRow.modelData.project || view.displayPath(changeRow.key)");
+    expect(view).toContain("projectRow.modelData.project || view.displayPath(projectRow.key)");
+    const acceptSrc = view.match(/function acceptPreview\(address, rawPath\) \{[\s\S]*?\n  \}/)![0];
+    const removed: string[] = [];
+    const run = (previewsEnabled: boolean, privacyMode: boolean) => {
+      let cache: Record<string, string> = {};
+      const fn = Function("previewsEnabled", "privacyMode", "previewCache", "view", `
+        ${acceptSrc}
+        var out = acceptPreview("0x1", "/tmp/infomarchy-preview-abc123/preview.png")
+        return { out, cache: previewCache }
+      `);
+      return fn(previewsEnabled, privacyMode, cache, { desk: { removePreview: (s: string) => removed.push(s) } });
+    };
+    expect(run(true, true).out).toBe("");
+    expect(run(false, false).out).toBe("");
+    expect(removed).toEqual(["file:///tmp/infomarchy-preview-abc123/preview.png", "file:///tmp/infomarchy-preview-abc123/preview.png"]);
+    expect(run(true, false).out).toMatch(/^file:\/\/\/tmp\/infomarchy-preview-abc123\/preview\.png\?/);
+  });
+});
+
+describe("E4-10: right-column drag reordering skips unconfigured cards and hides empty column", () => {
+  test("moveRight accepts a visibility map so dragging skips empty fleet/hermesHosts", () => {
+    const norm = settings.match(/function normalizedRightOrder\(value\) \{[\s\S]*?\n  \}/)![0];
+    const adj = settings.match(/function adjacentEnabledIndex\([\s\S]*?\n  \}/)![0];
+    const move = settings.match(/function moveRight\([\s\S]*?\n  \}/)![0];
+    const harness = Function(`
+      var rightOrder = ["usage", "localAi", "remoteRoster", "fleet", "hermesHosts", "machine", "media", "containers"]
+      var sections = {}
+      function persist() {}
+      ${norm}
+      ${adj}
+      ${move}
+      return { moveRight, order: () => rightOrder }
+    `)();
+    const vis = { usage: true, localAi: true, fleet: false, hermesHosts: false, machine: true, media: true, containers: true };
+    expect(harness.moveRight("localAi", 1, vis)).toBe(true);
+    expect(harness.order().indexOf("localAi")).toBeGreaterThan(harness.order().indexOf("machine"));
+  });
+
+  test("rightColumn hides when optional cards have no hosts and leftColumn widens", () => {
+    expect(view).toContain('(view.sectionEnabled("fleet") && view.fleet.length > 0) || (view.sectionEnabled("hermesHosts") && view.hermesHosts.length > 0)');
+    const maxExpr = view.match(/Layout\.maximumWidth: (rightColumn\.visible \? [^\n]+)/)![1];
+    const evalMax = (visible: boolean) => Function("view", "rightColumn", `return ${maxExpr}`)({ width: 1920, rightColumnWidth: 500, gap: 10 }, { visible });
+    expect(evalMax(true)).toBe(1920 - 500 - 50);
+    expect(evalMax(false)).toBe(1920 - 40);
+  });
+});
+
+describe("E4-11: collectorKill stops when collector exits or stops running", () => {
+  test("collector stops collectorKill in onExited and when !running", () => {
+    const block = model.slice(model.indexOf("id: collector"), model.indexOf("function startCollector()"));
+    expect(block).toContain("} else {\n        collectorKill.stop()");
+    expect(block).toContain("onExited: function(exitCode) {\n      collectorKill.stop()");
+  });
+});
+
+describe("E4-12: navigation, FLEET blocked state, and IPv6 fleet focus", () => {
+  test("keyboardStep handles initial < 0 for both directions and activateKeyboardSession uses focusSession", () => {
+    const stepSrc = view.match(/function keyboardStep\(delta\) \{[\s\S]*?\n  \}/)![0];
+    const runSteps = (len: number, deltas: number[]) => {
+      const fn = Function("sortedSessions", `
+        var keyboardSessionIndex = -1
+        ${stepSrc}
+        return function(deltas) { return deltas.map(function(d) { keyboardStep(d); return keyboardSessionIndex }) }
+      `)(Array.from({ length: len }));
+      return fn(deltas);
+    };
+    expect(runSteps(3, [-1])).toEqual([2]);
+    expect(runSteps(1, [-1, -1])).toEqual([0, 0]);
+    expect(runSteps(3, [1, 1, 1, 1])).toEqual([0, 1, 2, 0]);
+    expect(view).toContain("if (session && view.desk.focusSession(session)) view.navigated()");
+  });
+
+  test("jumpHint handles boomux, card cursor uses sessionReachable, and activateAttention calls navigated on any action", () => {
+    const jumpHint = Function(`return (${view.match(/function jumpHint\(item\) \{[\s\S]*?\n  \}/)![0]})`)();
+    expect(jumpHint({ hosts: [{ kind: "boomux", shellId: "sh_12345678" }] })).toBe(" · click opens its Boomux shell");
+    expect(view).toContain("cursorShape: view.sessionReachable(sc.modelData) ? Qt.PointingHandCursor : Qt.ArrowCursor");
+    expect(view).toContain("if (!view.sessionReachable(item) && view.desk.canResume");
+    expect(view).toContain("if (view.desk.canResume(item.provider, item.session) && view.desk.resumeSession(item.provider, item.session, item.cwd)) { view.navigated(); return true }");
+    expect(view).toContain("if (view.desk.canOpenProject(item.cwd) && view.desk.openProject(item.cwd)) { view.navigated(); return true }");
+    expect(view).toContain("onTapped: view.openFleetSession(fleetHost.modelData.host, fleetSession.modelData.tmux)");
+    expect(view).toContain("onClicked: view.openProjectAndNavigate(changeRow.modelData.cwd)");
+    expect(view).toContain("onClicked: view.openProjectAndNavigate(projectRow.modelData.cwd)");
+    expect(view).toContain("onClicked: if (view.openProjectAndNavigate(sessionInspector.session.cwd)) view.inspectedSession = null");
+    expect(view).toContain("onClicked: if (view.openProjectAndNavigate(promptDrawer.prompt.project)) view.selectedPrompt = null");
+  });
+
+  test("FLEET gates session rows on host.ok and highlights blocked sessions in red", () => {
+    const fleet = view.slice(view.indexOf('title: "FLEET"'), view.indexOf("id: hermesHostsCard"));
+    expect(fleet).toContain("model: fleetHost.modelData.ok ? (fleetHost.modelData.sessions || []) : []");
+    expect(fleet).toContain('readonly property bool blocked: fleetSession.modelData.attention === "blocked"');
+    expect(fleet).toContain("readonly property color statusTone: blocked ? view.desk.red : view.desk.yellow");
+    expect(fleet).toContain('text: fleetSession.blocked ? "BLOCKED" : "NEEDS YOU"');
+  });
+
+  test("focusFleetSession accepts IPv6 literals and passes -- before host alias", () => {
+    const fnSrc = model.match(/function focusFleetSession\(host, tmux\) \{[\s\S]*?\n  \}/)![0];
+    const calls: string[][] = [];
+    const focusFleetSession = Function("Quickshell", `return (${fnSrc})`)({ execDetached: (argv: string[]) => calls.push(argv) });
+    expect(focusFleetSession("fd7a:115c:a1e0::1", { session: "work" })).toBe(true);
+    expect(focusFleetSession("box-1.local", { session: "work" })).toBe(true);
+    expect(focusFleetSession("-oProxyCommand=evil", { session: "work" })).toBe(false);
+    expect(focusFleetSession("bad host", { session: "work" })).toBe(false);
+    expect(calls[0].slice(0, 6)).toEqual(["uwsm-app", "--", "xdg-terminal-exec", "ssh", "-t", "--"]);
+    expect(calls[0][6]).toBe("fd7a:115c:a1e0::1");
+  });
+});
+
+describe("E4-13: defensive numeric, roster, and app-state guards", () => {
+  test("sessionResourceLine handles missing/non-finite fields without throwing", () => {
+    const finiteSrc = view.match(/function finiteNum\(value\) \{[^\n]+\}/)![0];
+    const resSrc = view.match(/function sessionResourceLine\(res, verbose\) \{[\s\S]*?\n  \}/)![0];
+    const format = Function("view", `${finiteSrc}\n${resSrc}\nreturn sessionResourceLine`)({ desk: { bytes: (n: number) => `${n}B` } });
+    expect(format({}, false)).toBe("cpu — · ram — · — proc");
+    expect(format({ cpuPct: undefined, rss: NaN, processes: Infinity }, true)).toBe("CPU —   ·   RAM —   ·   — PROCESSES");
+    expect(format({ cpuPct: 12.34, rss: 512, processes: 3, gpuMemory: 1024 }, false)).toBe("cpu 12.3% · ram 512B · 3 proc · gpu 1024B");
+    const apps = readFileSync(join(import.meta.dir, "Apps.qml"), "utf8");
+    expect(apps).toContain('String(tile.modelData.state || "").toUpperCase()');
+    const rosterBlock = view.slice(view.indexOf("id: remoteRosterCard"), view.indexOf("// ---- machine corner"));
+    expect(rosterBlock).toContain("Array.isArray(roster.needsYou) ? roster.needsYou : []");
+    expect(rosterBlock).toContain("(remoteRosterCard.roster.counts || {})");
+  });
+});
+
+describe("E4-14: Kimi in ACTIVITY kinds and wrapping HeatPanel legend", () => {
+  test("ACTIVITY includes kimi with provider color/label and HeatPanel wraps chips above heatStatus", () => {
+    expect(model).toContain('case "kimi": return root.blue');
+    expect(model).toContain('case "kimi": return "Kimi"');
+    const legendBlock = view.slice(view.indexOf("id: legend"), view.indexOf("component Meter: Item"));
+    expect(legendBlock).toContain("Flow {");
+    expect(legendBlock).toContain("id: legendChips");
+    expect(legendBlock).toContain("id: heatStatus");
+  });
+});
+
+describe("E4-15: localAiCard.ensureSelection does not overwrite settings before ready or in demoMode", () => {
+  test("ensureSelection guards on settings.ready and desk.demoMode", () => {
+    const fn = view.match(/function ensureSelection\(\) \{[\s\S]*?\n          \}/)![0];
+    expect(fn).toContain("if (!view.settings.ready || view.desk.demoMode) return");
+  });
+});
+
+describe("E4-16: InfoModel keeps reactive theme color bindings and resets on missing colors.toml", () => {
+  test("parseColors updates parsedColors and colorsFile resets onLoadFailed", () => {
+    expect(model).toContain("property var parsedColors: ({})");
+    expect(model).toContain("property color green: root.parsedColors.green || root.parsedColors.color2 || Commons.Color.accent");
+    expect(model).toContain("property color themeBackground: root.parsedColors.background || Commons.Color.background");
+    expect(model).toContain("root.parsedColors = map");
+    expect(model).toContain('onLoadFailed: root.parseColors("")');
+  });
+});
+
+describe("E4-17: all QML file-URL script paths decode percent-encoding", () => {
+  test("every Qt.resolvedUrl file:// strip across all QML files calls decodeURIComponent", () => {
+    for (const name of readdirSync(import.meta.dir).filter(n => n.endsWith(".qml"))) {
+      const lines = readFileSync(join(import.meta.dir, name), "utf8").split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].includes("Qt.resolvedUrl(") && lines[i].includes('replace(/^file:\\/\\//, "")')) {
+          expect(lines[i], `${name}:${i + 1}`).toContain("decodeURIComponent(");
+        }
+      }
+    }
+  });
+});
+
+describe("E4-19/E4-20: refcounted coverCount, own-unmap isolation, dead code and UID env removal", () => {
+  test("handleLayerEvent refcounts multi-monitor covers and ignores only own unmaps", () => {
+    const fnSrc = service.match(/function handleLayerEvent\(name, data\) \{[\s\S]*?\n  \}/)![0];
+    const noteSrc = service.match(/function noteOwnMap\(mapped\) \{[\s\S]*?\n  \}/)![0];
+    const sim = Function(`
+      var coverCount = 0, ownClosePending = 0
+      var ownMapGuard = { running: false, interval: 5000, restart() { this.running = true } }
+      var coverTimeout = { running: false, restart() { this.running = true }, stop() { this.running = false } }
+      var ownCloseGuard = { running: false, restart() { this.running = true }, stop() { this.running = false } }
+      ${noteSrc}
+      ${fnSrc}
+      return {
+        open: () => handleLayerEvent("openlayer", "omarchy-background"),
+        close: () => handleLayerEvent("closelayer", "omarchy-background"),
+        noteOwnMap,
+        clearMapGuard: () => { ownMapGuard.running = false },
+        state: () => ({ coverCount, ownClosePending, timeout: coverTimeout.running, mapGuard: ownMapGuard.running }),
+      }
+    `)();
+    // Two monitors open two covers; one close keeps coverUp active until second closes.
+    sim.open();
+    sim.open();
+    expect(sim.state().coverCount).toBe(2);
+    sim.close();
+    expect(sim.state().coverCount).toBe(1);
+    expect(sim.state().timeout).toBe(true);
+    sim.close();
+    expect(sim.state().coverCount).toBe(0);
+    expect(sim.state().timeout).toBe(false);
+    // Unmapping our own panel due to coverUp must NOT drop the external closelayer.
+    sim.open();
+    sim.noteOwnMap(false);
+    expect(sim.state().mapGuard).toBe(false);
+    sim.close(); // our own unmap
+    expect(sim.state().coverCount).toBe(1);
+    sim.close(); // external cover closing right after
+    expect(sim.state().coverCount).toBe(0);
+    // Remapping our own panel guards openlayer.
+    sim.noteOwnMap(true);
+    sim.open();
+    expect(sim.state().coverCount).toBe(0);
+  });
+
+  test("dead firstScreen and unexported UID fallback are gone", () => {
+    expect(service).not.toContain("firstScreen");
+    expect(service).not.toContain('Quickshell.env("UID")');
+    expect(overlay).not.toContain('Quickshell.env("UID")');
+    expect(service).toContain('"/tmp/infomarchy-demo"');
+    expect(overlay).toContain('"/tmp/infomarchy-demo"');
   });
 });
 

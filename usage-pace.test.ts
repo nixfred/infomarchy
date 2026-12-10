@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -100,9 +100,18 @@ function meterSource(): string {
   return view.slice(start, i + 1);
 }
 
-const RUNNER = ["/usr/lib/qt6/bin/qmltestrunner", "/usr/bin/qmltestrunner"].find(path => existsSync(path)) || "";
+const RUNNER = [
+  Bun.which("qmltestrunner"),
+  Bun.which("qmltestrunner6"),
+  "/usr/lib/qt6/bin/qmltestrunner",
+  "/usr/bin/qmltestrunner",
+  "/usr/lib/qt6/bin/qmltestrunner6",
+  "/usr/bin/qmltestrunner6",
+  "/usr/lib/x86_64-linux-gnu/qt6/bin/qmltestrunner",
+  "/usr/lib/aarch64-linux-gnu/qt6/bin/qmltestrunner",
+].find((path): path is string => !!path && existsSync(path)) || "";
 
-function writeFixture(): string {
+function writeFixture(): { dir: string; file: string } {
   const dir = mkdtempSync(join(tmpdir(), "infomarchy-pace-"));
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "qmldir"), "singleton Style Style.qml\nsingleton Util Util.qml\nsingleton Color Color.qml\n");
@@ -214,7 +223,7 @@ Item {
   }
 }
 `);
-  return file;
+  return { dir, file };
 }
 
 describe("the real Meter draws the even-pace tick", () => {
@@ -236,19 +245,24 @@ describe("the real Meter draws the even-pace tick", () => {
   });
 
   test("pixels: ahead of pace, behind pace, no pace, bad pace, and position", () => {
-    const file = writeFixture();
-    const result = Bun.spawnSync([RUNNER, "-input", file], {
-      env: { ...process.env, QT_QPA_PLATFORM: "offscreen", QT_QUICK_BACKEND: "software" },
-    });
-    const output = result.stdout.toString() + result.stderr.toString();
-    for (const name of [
-      "test_tick_over_the_fill_is_bright_against_the_red",
-      "test_tick_beyond_the_fill_stands_out_of_the_empty_track",
-      "test_no_pace_draws_no_tick",
-      "test_an_impossible_pace_draws_no_tick",
-      "test_the_tick_lands_where_the_fraction_says",
-    ]) expect(output, output).toContain(`PASS   : qmltestrunner::PaceTick::${name}()`);
-    expect(result.exitCode, output).toBe(0);
+    expect(RUNNER, "install qt6-declarative for qmltestrunner").not.toBe("");
+    const { dir, file } = writeFixture();
+    try {
+      const result = Bun.spawnSync([RUNNER, "-input", file], {
+        env: { ...process.env, QT_QPA_PLATFORM: "offscreen", QT_QUICK_BACKEND: "software" },
+      });
+      const output = result.stdout.toString() + result.stderr.toString();
+      for (const name of [
+        "test_tick_over_the_fill_is_bright_against_the_red",
+        "test_tick_beyond_the_fill_stands_out_of_the_empty_track",
+        "test_no_pace_draws_no_tick",
+        "test_an_impossible_pace_draws_no_tick",
+        "test_the_tick_lands_where_the_fraction_says",
+      ]) expect(output, output).toContain(`PASS   : qmltestrunner::PaceTick::${name}()`);
+      expect(result.exitCode, output).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 60_000);
 });
 

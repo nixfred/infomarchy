@@ -64,6 +64,17 @@ Item {
   property string githubKindFilter: ""
   property var inspectedSession: null
   property var selectedPrompt: null
+  onAboutOpenChanged: if (aboutOpen) { settingsOpen = false; inspectedSession = null; selectedPrompt = null }
+  onSettingsOpenChanged: if (settingsOpen) { aboutOpen = false; inspectedSession = null; selectedPrompt = null }
+  onInspectedSessionChanged: if (inspectedSession) { settingsOpen = false; aboutOpen = false; selectedPrompt = null }
+  onSelectedPromptChanged: if (selectedPrompt) { settingsOpen = false; aboutOpen = false; inspectedSession = null }
+  readonly property bool modalOpen: settingsOpen || aboutOpen || !!liveInspectedSession || !!selectedPrompt
+  function closeModals() {
+    settingsOpen = false
+    aboutOpen = false
+    inspectedSession = null
+    selectedPrompt = null
+  }
   property string usageProviderFilter: ""
   property bool usageForecastMode: false
   // Trend chart metric: tokens processed per day, or their estimated API value.
@@ -127,6 +138,52 @@ Item {
     if (!address) return
     view.desk.focusWindow(address)
     view.navigated()
+  }
+  function acceptPreview(address, rawPath) {
+    var path = String(rawPath || "").trim()
+    if (!path) return ""
+    if (!previewsEnabled || privacyMode) { view.desk.removePreview("file://" + path); return "" }
+    var source = "file://" + path + "?" + Date.now()
+    var next = {}
+    for (var key in previewCache) next[key] = previewCache[key]
+    // Replacing a preview for this window: delete the old artifact first.
+    if (next[address]) view.desk.removePreview(next[address])
+    next[address] = source
+    previewCache = next
+    return source
+  }
+  function openProjectAndNavigate(cwd) {
+    if (view.desk.openProject(cwd)) { view.navigated(); return true }
+    return false
+  }
+  function openFleetSession(host, tmux) {
+    if (view.desk.focusFleetSession(host, tmux)) { view.navigated(); return true }
+    return false
+  }
+  function rightCardVisibility() {
+    return {
+      usage: sectionEnabled("usage"),
+      localAi: sectionEnabled("localAi"),
+      fleet: sectionEnabled("fleet") && fleet.length > 0,
+      hermesHosts: sectionEnabled("hermesHosts") && hermesHosts.length > 0,
+      machine: sectionEnabled("machine"),
+      media: sectionEnabled("media"),
+      containers: sectionEnabled("containers")
+    }
+  }
+  function moveCard(group, id, direction) {
+    if (group === "ops") return settings.moveOps(id, direction)
+    return settings.moveRight(id, direction, rightCardVisibility())
+  }
+  function finiteNum(value) { return typeof value === "number" && isFinite(value) }
+  function sessionResourceLine(res, verbose) {
+    var r = res || ({})
+    var cpu = finiteNum(r.cpuPct) ? r.cpuPct.toFixed(1) + "%" : "—"
+    var ram = finiteNum(r.rss) ? view.desk.bytes(r.rss) : "—"
+    var procs = finiteNum(r.processes) ? String(r.processes) : "—"
+    var gpu = finiteNum(r.gpuMemory) && r.gpuMemory > 0 ? view.desk.bytes(r.gpuMemory) : ""
+    if (verbose) return "CPU " + cpu + "   ·   RAM " + ram + "   ·   " + procs + " PROCESSES" + (gpu ? "   ·   GPU " + gpu : "")
+    return "cpu " + cpu + " · ram " + ram + " · " + procs + " proc" + (gpu ? " · gpu " + gpu : "")
   }
   // Room for the bar. The background layer ignores exclusion zones on purpose,
   // so the cards keep their own margin instead of drawing under it. The
@@ -445,6 +502,7 @@ Item {
     if (s.window) return " · click jumps to the pane"
     if (hosts.some(function(h) { return h && h.kind === "orca" && h.handle })) return " · click opens its Orca tab"
     if (has("herdr")) return " · click opens its Herdr pane"
+    if (hosts.some(function(h) { return h && h.kind === "boomux" && h.shellId })) return " · click opens its Boomux shell"
     if (hosts.some(function(h) { return h && h.kind === "background" && h.attachId })) return " · click attaches a terminal"
     if (hosts.some(function(h) { return h && h.kind === "daemon" && h.attach })) return " · click attaches a terminal"
     if (has("daemon")) return " · no terminal to jump to"
@@ -519,14 +577,14 @@ Item {
     return parts.length ? parts.join(" · ") : "clean at " + (change.headShort || "HEAD")
   }
   function attentionPrimaryLabel(item) {
-    if (!(item.window && item.window.address) && view.desk.canResume(item.provider, item.session)) return "RESUME"
-    if (!(item.window && item.window.address) && view.desk.canOpenProject(item.cwd)) return "OPEN PROJECT"
+    if (!view.sessionReachable(item) && view.desk.canResume(item.provider, item.session)) return "RESUME"
+    if (!view.sessionReachable(item) && view.desk.canOpenProject(item.cwd)) return "OPEN PROJECT"
     return item.attentionAction === "answer" ? "ANSWER" : item.attentionAction === "review" ? "REVIEW" : item.attentionAction === "resolve" ? "RESOLVE" : "FOCUS"
   }
   function activateAttention(item) {
-    if (item.window && item.window.address) { view.desk.focusSession(item); view.navigated(); return true }
-    if (view.desk.canResume(item.provider, item.session)) return view.desk.resumeSession(item.provider, item.session, item.cwd)
-    if (view.desk.canOpenProject(item.cwd)) return view.desk.openProject(item.cwd)
+    if (view.desk.focusSession(item)) { view.navigated(); return true }
+    if (view.desk.canResume(item.provider, item.session) && view.desk.resumeSession(item.provider, item.session, item.cwd)) { view.navigated(); return true }
+    if (view.desk.canOpenProject(item.cwd) && view.desk.openProject(item.cwd)) { view.navigated(); return true }
     return false
   }
   function usageWindowMs(label) { return /week|7-day/i.test(String(label || "")) ? 7 * 86400000 : /session|5-hour/i.test(String(label || "")) ? 5 * 3600000 : 0 }
@@ -681,11 +739,12 @@ Item {
   // than the rendered list would put the highlight ring on the wrong card.
   function keyboardStep(delta) {
     if (!sortedSessions.length) { keyboardSessionIndex = -1; return }
+    if (keyboardSessionIndex < 0 || keyboardSessionIndex >= sortedSessions.length) { keyboardSessionIndex = Number(delta) < 0 ? sortedSessions.length - 1 : 0; return }
     keyboardSessionIndex = (keyboardSessionIndex + Number(delta) + sortedSessions.length) % sortedSessions.length
   }
   function activateKeyboardSession() {
     var session = sortedSessions[keyboardSessionIndex]
-    if (session && session.window && session.window.address) navigateTo(session.window.address)
+    if (session && view.desk.focusSession(session)) view.navigated()
   }
   // inspectedSession/selectedPrompt hold a copy of the delegate's modelData from
   // click time. sessions is replaced on every 4s snapshot, so the drawer used to
@@ -928,8 +987,7 @@ Item {
             var extent = card.dragAxis === "horizontal" ? card.width : card.height
             var threshold = Math.min(extent * 0.24, Math.round(46 * Style.fontScale))
             if (Math.abs(offset) >= threshold) {
-              if (card.moveGroup === "ops") view.settings.moveOps(card.moveId, offset > 0 ? 1 : -1)
-              else view.settings.moveRight(card.moveId, offset > 0 ? 1 : -1)
+              view.moveCard(card.moveGroup, card.moveId, offset > 0 ? 1 : -1)
             }
             card.dragging = false
             card.dragOffsetX = 0
@@ -1113,40 +1171,45 @@ Item {
         }
       }
     }
-    RowLayout {
+    ColumnLayout {
       id: legend
       anchors { top: heat.bottom; topMargin: Style.spacing.md; left: parent.left; right: parent.right }
-      spacing: Style.spacing.md
-      Repeater {
-        model: panel.kinds
-        delegate: Rectangle {
-          id: kindChip
-          required property string modelData
-          readonly property bool selected: panel.selectedKind === modelData
-          readonly property color tone: panel.colorFor(modelData)
-          implicitWidth: kindChipRow.implicitWidth + Style.spacing.sm * 2
-          implicitHeight: kindChipRow.implicitHeight + Style.spacing.xs * 2
-          radius: view.radius
-          color: selected ? Util.alpha(tone, 0.16) : "transparent"
-          border.color: selected ? Util.alpha(tone, 0.8) : "transparent"
-          border.width: selected ? 1 : 0
-          opacity: panel.selectedKind && !selected ? 0.34 : 1
-          RowLayout {
-            id: kindChipRow
-            anchors.centerIn: parent
-            spacing: Style.spacing.xs
-            Rectangle { width: 8; height: 8; radius: 2; color: kindChip.tone }
-            PlainText { text: panel.labelFor(kindChip.modelData); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
-          }
-          MouseArea {
-            anchors.fill: parent
-            enabled: view.interactive
-            cursorShape: Qt.PointingHandCursor
-            onClicked: panel.kindClicked(kindChip.modelData)
+      spacing: Style.spacing.xs
+      Flow {
+        id: legendChips
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        spacing: Style.spacing.sm
+        Repeater {
+          model: panel.kinds
+          delegate: Rectangle {
+            id: kindChip
+            required property string modelData
+            readonly property bool selected: panel.selectedKind === modelData
+            readonly property color tone: panel.colorFor(modelData)
+            implicitWidth: kindChipRow.implicitWidth + Style.spacing.sm * 2
+            implicitHeight: kindChipRow.implicitHeight + Style.spacing.xs * 2
+            radius: view.radius
+            color: selected ? Util.alpha(tone, 0.16) : "transparent"
+            border.color: selected ? Util.alpha(tone, 0.8) : "transparent"
+            border.width: selected ? 1 : 0
+            opacity: panel.selectedKind && !selected ? 0.34 : 1
+            RowLayout {
+              id: kindChipRow
+              anchors.centerIn: parent
+              spacing: Style.spacing.xs
+              Rectangle { width: 8; height: 8; radius: 2; color: kindChip.tone }
+              PlainText { text: panel.labelFor(kindChip.modelData); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+            }
+            MouseArea {
+              anchors.fill: parent
+              enabled: view.interactive
+              cursorShape: Qt.PointingHandCursor
+              onClicked: panel.kindClicked(kindChip.modelData)
+            }
           }
         }
       }
-      Item { Layout.fillWidth: true; Layout.minimumWidth: 0 }
       PlainText {
         id: heatStatus
         Layout.fillWidth: true
@@ -1432,6 +1495,7 @@ Item {
           width: parent.width
           desk: view.desk
           interactive: view.interactive
+          keyboardAvailable: view.keyboardAvailable
         }
       }
 
@@ -1446,7 +1510,7 @@ Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.preferredWidth: 3
-        Layout.maximumWidth: view.width - view.rightColumnWidth - view.gap * 5
+        Layout.maximumWidth: rightColumn.visible ? view.width - view.rightColumnWidth - view.gap * 5 : view.width - view.gap * 4
         spacing: view.gap
 
         // ---- live sessions ----
@@ -1532,22 +1596,15 @@ Item {
                 opacity: (sc.modelData.hosts || []).some(function(h) { return h && h.kind === "background" }) ? 0.72 : 1
                 color: hover.containsMouse ? Util.alpha(tone, 0.16) : Util.alpha(tone, 0.08)
                 border.color: view.keyboardSessionIndex === index ? tone : Util.alpha(tone, hover.containsMouse ? 0.9 : 0.45); border.width: view.keyboardSessionIndex === index ? 2 : 1; radius: view.radius
-                Image { anchors.fill: parent; visible: hover.containsMouse && view.previewsEnabled && !view.privacyMode && sc.previewSource !== ""; source: sc.previewSource; fillMode: Image.PreserveAspectCrop; opacity: 0.28 }
-                Timer { interval: 600; running: hover.containsMouse && view.previewsEnabled && !view.privacyMode && sc.previewSource === "" && !!(sc.modelData.window && sc.modelData.window.address); onTriggered: if (!previewProc.running) previewProc.running = true }
+                readonly property bool canPreview: view.previewsEnabled && !view.privacyMode
+                Image { anchors.fill: parent; visible: hover.containsMouse && sc.canPreview && sc.previewSource !== ""; source: sc.previewSource; fillMode: Image.PreserveAspectCrop; opacity: 0.28 }
+                Timer { interval: 600; running: hover.containsMouse && sc.canPreview && sc.previewSource === "" && !!(sc.modelData.window && sc.modelData.window.address); onTriggered: if (!previewProc.running) previewProc.running = true }
                 Process {
                   id: previewProc
                   command: ["bun", view.desk.previewPath, (sc.modelData.window || {}).address || ""]
                   stdout: StdioCollector { onStreamFinished: {
-                    var path = String(text || "").trim()
-                    if (!path) return
-                    var source = "file://" + path + "?" + Date.now(), address = String((sc.modelData.window || {}).address || "")
-                    var next = {}
-                    for (var key in view.previewCache) next[key] = view.previewCache[key]
-                    // Replacing a preview for this window: delete the old artifact first.
-                    if (next[address]) view.desk.removePreview(next[address])
-                    next[address] = source
-                    view.previewCache = next
-                    sc.previewSource = source
+                    var source = view.acceptPreview(String((sc.modelData.window || {}).address || ""), text)
+                    if (source) sc.previewSource = source
                   } }
                 }
                 ColumnLayout {
@@ -1731,11 +1788,11 @@ Item {
                   PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && ((sc.modelData.hosts || []).length > 0); text: "hosted in " + view.sessionHostLabel(sc.modelData) + view.jumpHint(sc.modelData); color: sc.tone; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
                   PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && (!!view.displayTopic(sc.modelData.topic) && !!(sc.modelData.window && sc.modelData.window.title)); text: view.displayTitle((sc.modelData.window || {}).title); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
                   PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && (!!sc.modelData.git); text: sc.modelData.git ? ("git " + sc.modelData.git.branch + (sc.modelData.git.dirty ? " · " + sc.modelData.git.dirty + " changed" : " · clean") + (sc.modelData.git.ahead ? " · ↑" + sc.modelData.git.ahead : "") + (sc.modelData.git.behind ? " · ↓" + sc.modelData.git.behind : "") + (sc.modelData.git.conflicts ? " · " + sc.modelData.git.conflicts + " conflicts" : "")) : ""; color: sc.modelData.git && sc.modelData.git.conflicts ? view.desk.red : sc.modelData.git && sc.modelData.git.dirty ? view.desk.yellow : view.desk.green; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
-                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: "pid " + sc.modelData.pid + (sc.modelData.name ? " · " + sc.modelData.name : "") + (sc.modelData.window ? " · ws " + sc.modelData.window.workspace : " · no window") + " · cpu " + (sc.modelData.resources && sc.modelData.resources.cpuPct !== null ? sc.modelData.resources.cpuPct.toFixed(1) + "%" : "—") + " · ram " + ((sc.modelData.resources || {}).rss !== null ? view.desk.bytes((sc.modelData.resources || {}).rss) : "—") + " · " + ((sc.modelData.resources || {}).processes !== null ? ((sc.modelData.resources || {}).processes || 0) : "—") + " proc" + ((sc.modelData.resources || {}).gpuMemory ? " · gpu " + view.desk.bytes(sc.modelData.resources.gpuMemory) : ""); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
+                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: "pid " + sc.modelData.pid + (sc.modelData.name ? " · " + sc.modelData.name : "") + (sc.modelData.window ? " · ws " + sc.modelData.window.workspace : " · no window") + " · " + view.sessionResourceLine(sc.modelData.resources, false); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
                 }
                 MouseArea {
                   id: hover; anchors.fill: parent; hoverEnabled: true; enabled: view.interactive
-                  cursorShape: sc.modelData.window || (sc.modelData.hosts || []).some(function(h) { return h && ((h.kind === "boomux" && h.shellId) || (h.kind === "background" && h.attachId)) }) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  cursorShape: view.sessionReachable(sc.modelData) ? Qt.PointingHandCursor : Qt.ArrowCursor
                   acceptedButtons: Qt.LeftButton | Qt.RightButton
                   onClicked: function(mouse) {
                     if (mouse.button === Qt.RightButton) view.inspectedSession = sc.grouped ? (sc.modelData.owner || null) : sc.modelData
@@ -1745,7 +1802,7 @@ Item {
               }
             }
             PlainText {
-              visible: view.sessions.length === 0
+              visible: view.sortedSessions.length === 0
               // Parent is a Flow: Layout.* is ignored there, so size explicitly or wrapMode never wraps.
               width: sessionFlow.width
               wrapMode: Text.Wrap
@@ -1819,7 +1876,7 @@ Item {
                     RowLayout {
                       Layout.fillWidth: true
                       Rectangle { width: 7; height: 7; radius: 4; color: changeRow.unseen ? changeRow.tone : view.textFaint }
-                      PlainText { text: changeRow.modelData.project || changeRow.key; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; font.bold: changeRow.unseen; Layout.preferredWidth: Math.round(120 * Style.fontScale); elide: Text.ElideMiddle }
+                      PlainText { text: changeRow.modelData.project || view.displayPath(changeRow.key); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; font.bold: changeRow.unseen; Layout.preferredWidth: Math.round(120 * Style.fontScale); elide: Text.ElideMiddle }
                       PlainText { Layout.fillWidth: true; text: view.changeSummary(changeRow.modelData); color: changeRow.unseen ? changeRow.tone : view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
                       PlainText { text: changeRow.expanded ? "▴" : "▾"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
                     }
@@ -1836,7 +1893,7 @@ Item {
                           MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.desk.copyText(parent.modelData) }
                         }
                       }
-                      Tag { visible: !!changeRow.modelData.cwd; text: "OPEN PROJECT"; tone: view.desk.green; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.desk.openProject(changeRow.modelData.cwd) } }
+                      Tag { visible: !!changeRow.modelData.cwd; text: "OPEN PROJECT"; tone: view.desk.green; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.openProjectAndNavigate(changeRow.modelData.cwd) } }
                     }
                     PlainText { Layout.fillWidth: true; visible: changeRow.expanded && !!changeRow.change.commitSubject; text: (changeRow.change.headShort || "HEAD") + " · " + changeRow.change.commitSubject; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
                   }
@@ -1976,14 +2033,14 @@ Item {
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: Style.spacing.sm }
                     spacing: Style.spacing.sm
                     Tag { text: view.projectStatusLabel(projectRow.modelData); tone: projectRow.tone }
-                    PlainText { text: projectRow.modelData.project || projectRow.key; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; font.bold: true; elide: Text.ElideMiddle; Layout.maximumWidth: Math.round(120 * Style.fontScale) }
+                    PlainText { text: projectRow.modelData.project || view.displayPath(projectRow.key); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; font.bold: true; elide: Text.ElideMiddle; Layout.maximumWidth: Math.round(120 * Style.fontScale) }
                     PlainText {
                       Layout.fillWidth: true
                       text: (projectRow.git.branch || "no branch") + (projectRow.git.dirty ? " · " + projectRow.git.dirty + " changed" : " · clean") + (projectRow.git.ahead ? " · ↑" + projectRow.git.ahead : "") + (projectRow.git.behind ? " · ↓" + projectRow.git.behind : "") + (projectRow.git.conflicts ? " · " + projectRow.git.conflicts + " conflicts" : "") + " · " + view.ciLabel(projectRow.modelData)
                       color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight
                     }
                     PlainText { text: (projectRow.modelData.agents || []).length + " AI"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
-                    Tag { visible: view.desk.canOpenProject(projectRow.modelData.cwd); text: "OPEN"; tone: view.desk.green; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.desk.openProject(projectRow.modelData.cwd) } }
+                    Tag { visible: view.desk.canOpenProject(projectRow.modelData.cwd); text: "OPEN"; tone: view.desk.green; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.openProjectAndNavigate(projectRow.modelData.cwd) } }
                   }
                   HoverHandler { id: projectHover; enabled: view.interactive; cursorShape: Qt.PointingHandCursor }
                   TapHandler { enabled: view.interactive; onTapped: view.projectFilter = view.projectFilter === projectRow.key ? "" : projectRow.key }
@@ -2021,7 +2078,7 @@ Item {
               cells: (view.ai.heatmap || {}).cells || []
               startTs: (view.ai.heatmap || {}).start || 0
               days: (view.ai.heatmap || {}).days || []
-              kinds: ["claude", "codex", "grok", "hermes", "opencode", "pi", "omp", "muse", "cursor", "gemini", "ollama"]
+              kinds: ["claude", "kimi", "codex", "grok", "hermes", "opencode", "pi", "omp", "muse", "cursor", "gemini", "ollama"]
               unit: "prompts"
               kindFiltersCells: true
               selectedCell: view.activityCellFilter
@@ -2193,7 +2250,7 @@ Item {
                 spacing: Style.spacing.md
                 PlainText { text: (ri.pinned ? "★" : "") + view.desk.ago(ri.modelData.ts); color: ri.pinned ? ri.tone : view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; Layout.preferredWidth: Math.round(28 * Style.fontScale); horizontalAlignment: Text.AlignRight }
                 Tag { text: view.desk.providerLabel(ri.modelData.provider); tone: view.desk.providerColor(ri.modelData.provider) }
-                PlainText { text: (ri.modelData.project || "").replace(/^.*\//, "") ; color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; Layout.preferredWidth: Math.round(110 * Style.fontScale); elide: Text.ElideLeft }
+                PlainText { text: view.displayPath(ri.modelData.project || "").replace(/^.*\//, ""); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; Layout.preferredWidth: Math.round(110 * Style.fontScale); elide: Text.ElideLeft }
                 PlainText { Layout.fillWidth: true; text: view.displayPrompt(ri.modelData.text); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; elide: Text.ElideRight; maximumLineCount: 1 }
                 PlainText {
                   visible: recentHover.hovered && (ri.navigable || ri.resumable)
@@ -2272,7 +2329,7 @@ Item {
       // RIGHT COLUMN: usage + local AI + remote roster + machine corner
       GridLayout {
         id: rightColumn
-        visible: view.sectionEnabled("usage") || view.sectionEnabled("localAi") || view.sectionEnabled("machine") || view.sectionEnabled("media") || view.sectionEnabled("containers") || view.sectionEnabled("fleet") || view.sectionEnabled("hermesHosts") || !!view.ai.remoteRoster
+        visible: view.sectionEnabled("usage") || view.sectionEnabled("localAi") || view.sectionEnabled("machine") || view.sectionEnabled("media") || view.sectionEnabled("containers") || (view.sectionEnabled("fleet") && view.fleet.length > 0) || (view.sectionEnabled("hermesHosts") && view.hermesHosts.length > 0) || !!view.ai.remoteRoster
         Layout.fillHeight: true
         // A fixed column: content-driven widths let the column drift narrower
         // whenever card text became shrinkable, and rows then overran the border.
@@ -2555,6 +2612,7 @@ Item {
             return -1
           }
           function ensureSelection() {
+            if (!view.settings.ready || view.desk.demoMode) return
             var models = modelList()
             if (models.length && modelIndex(view.settings.selectedOllamaModel) < 0)
               view.settings.setSelectedOllamaModel(modelName(models[0]))
@@ -2606,7 +2664,7 @@ Item {
           }
           onOlChanged: ensureSelection()
           Component.onCompleted: ensureSelection()
-          hint: ol.up ? "ollama up · " + (ol.modelCount || 0) + " models" + (view.settings.ollamaHost ? " · " + String(view.settings.ollamaHost).replace(/^https?:\/\//, "") : "") : "ollama down"
+          hint: ol.up ? "ollama up · " + (ol.modelCount || 0) + " models" + (!view.privacyMode && view.settings.ollamaHost ? " · " + String(view.settings.ollamaHost).replace(/^https?:\/\//, "") : "") : "ollama down"
           ColumnLayout {
             id: localAiColumn
             // Anchors, not a width binding: the rows must be handed exactly the
@@ -2753,11 +2811,14 @@ Item {
               // sessions array, and this collapses to nothing — which is the
               // ps-only row exactly as it shipped.
               Repeater {
-                model: fleetHost.modelData.sessions || []
+                model: fleetHost.modelData.ok ? (fleetHost.modelData.sessions || []) : []
                 delegate: RowLayout {
                   id: fleetSession
                   required property var modelData
+                  readonly property bool blocked: fleetSession.modelData.attention === "blocked"
                   readonly property bool waiting: fleetSession.modelData.attention === "waiting"
+                  readonly property bool needsYou: blocked || waiting
+                  readonly property color statusTone: blocked ? view.desk.red : view.desk.yellow
                   readonly property bool clickable: view.interactive && !!fleetSession.modelData.tmux
                   Layout.fillWidth: true
                   Layout.leftMargin: Style.spacing.md
@@ -2770,11 +2831,11 @@ Item {
                   }
                   Rectangle {
                     width: 6; height: 6; radius: 3
-                    color: fleetSession.waiting ? view.desk.yellow : fleetSession.modelData.busy ? view.desk.cyan : view.textFaint
+                    color: fleetSession.needsYou ? fleetSession.statusTone : fleetSession.modelData.busy ? view.desk.cyan : view.textFaint
                   }
                   PlainText {
                     text: fleetSession.modelData.project || view.desk.providerLabel(fleetSession.modelData.provider)
-                    color: fleetSession.waiting ? view.desk.themeForeground : view.textDim
+                    color: fleetSession.needsYou ? view.desk.themeForeground : view.textDim
                     font.family: view.mono
                     font.pixelSize: Style.font.caption
                     Layout.fillWidth: true
@@ -2782,19 +2843,19 @@ Item {
                     elide: Text.ElideRight
                   }
                   Tag {
-                    visible: fleetSession.waiting
-                    text: "NEEDS YOU"
-                    tone: view.desk.yellow
+                    visible: fleetSession.needsYou
+                    text: fleetSession.blocked ? "BLOCKED" : "NEEDS YOU"
+                    tone: fleetSession.statusTone
                   }
                   PlainText {
-                    visible: !fleetSession.waiting && fleetSession.modelData.busy
+                    visible: !fleetSession.needsYou && fleetSession.modelData.busy
                     text: "working"
                     color: view.textFaint
                     font.family: view.mono
                     font.pixelSize: Style.font.caption
                   }
                   PlainText {
-                    visible: !fleetSession.waiting && !fleetSession.modelData.busy && fleetSession.modelData.stale
+                    visible: !fleetSession.needsYou && !fleetSession.modelData.busy && fleetSession.modelData.stale
                     text: "idle"
                     color: view.textFaint
                     font.family: view.mono
@@ -2803,7 +2864,7 @@ Item {
                   HoverHandler { enabled: fleetSession.clickable; cursorShape: Qt.PointingHandCursor }
                   TapHandler {
                     enabled: fleetSession.clickable
-                    onTapped: view.desk.focusFleetSession(fleetHost.modelData.host, fleetSession.modelData.tmux)
+                    onTapped: view.openFleetSession(fleetHost.modelData.host, fleetSession.modelData.tmux)
                   }
                 }
               }
@@ -2893,15 +2954,15 @@ Item {
           readonly property var roster: view.ai.remoteRoster || ({ state: "unavailable", fetchedAt: 0, counts: {}, needsYou: [], overflow: 0 })
           // Keep the 1080p right column compact; larger desks may show all four.
           readonly property int rowLimit: view.height / Style.fontScale <= 1080 ? 2 : 4
-          readonly property var rows: roster.needsYou.slice(0, rowLimit)
-          readonly property int remaining: roster.overflow + roster.needsYou.length - rows.length
+          readonly property var rows: (Array.isArray(roster.needsYou) ? roster.needsYou : []).slice(0, rowLimit)
+          readonly property int remaining: Number(roster.overflow || 0) + (Array.isArray(roster.needsYou) ? roster.needsYou.length : 0) - rows.length
           hint: (roster.state === "unavailable" ? "unavailable" : (roster.state === "stale" ? "stale · " : "") + view.desk.ago(roster.fetchedAt)) + (roster.workspace ? " · click to open" : "")
           ColumnLayout {
             anchors { left: parent.left; right: parent.right }
             spacing: Style.spacing.xs
             PlainText {
               Layout.fillWidth: true
-              text: remoteRosterCard.roster.state === "unavailable" ? "roster unavailable" : remoteRosterCard.roster.counts.busy + " busy · " + remoteRosterCard.roster.counts.idle + " idle · " + remoteRosterCard.roster.counts.offline + " offline"
+              text: remoteRosterCard.roster.state === "unavailable" ? "roster unavailable" : ((remoteRosterCard.roster.counts || {}).busy || 0) + " busy · " + ((remoteRosterCard.roster.counts || {}).idle || 0) + " idle · " + ((remoteRosterCard.roster.counts || {}).offline || 0) + " offline"
               color: view.textDim
               font.family: view.mono
               font.pixelSize: Style.font.caption
@@ -2912,7 +2973,7 @@ Item {
               delegate: PlainText {
                 required property var modelData
                 Layout.fillWidth: true
-                text: modelData.attention + " · " + (modelData.name || modelData.id) + " · " + modelData.lastLine
+                text: modelData.attention + " · " + (modelData.name || modelData.id) + " · " + view.displayPrompt(modelData.lastLine)
                 color: modelData.attention === "blocked" ? view.desk.red : view.desk.providerColor("remote")
                 font.family: view.mono
                 font.pixelSize: Style.font.caption
@@ -2936,7 +2997,7 @@ Item {
             enabled: view.interactive && !!remoteRosterCard.roster.workspace
             hoverEnabled: enabled
             cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-            onClicked: view.desk.focusWorkspace(remoteRosterCard.roster.workspace)
+            onClicked: { if (view.desk.focusWorkspace(remoteRosterCard.roster.workspace)) view.navigated() }
           }
         }
 
@@ -3268,6 +3329,7 @@ Item {
           width: settingsFlick.width
           settings: view.settings
           desk: view.desk
+          keyboardAvailable: view.keyboardAvailable !== false
         }
       }
     }
@@ -3326,9 +3388,16 @@ Item {
     onClicked: view.aboutOpen = false
   }
 
+  MouseArea {
+    z: 100
+    anchors.fill: parent
+    visible: sessionInspector.visible && view.interactive
+    acceptedButtons: Qt.AllButtons
+    onClicked: view.inspectedSession = null
+  }
   Rectangle {
     id: sessionInspector
-    z: 100
+    z: 101
     anchors.centerIn: parent
     visible: !!view.liveInspectedSession && view.sectionEnabled("sessions")
     width: Math.min(parent.width - view.gap * 4, Math.round(620 * Style.fontScale))
@@ -3339,6 +3408,12 @@ Item {
     border.width: 1
     readonly property var session: view.liveInspectedSession || ({})
     readonly property color tone: view.desk.providerColor(session.provider)
+    // Disarm destructive confirmation when switching target or closing, but NOT
+    // on liveInspectedSession re-resolution every 4s snapshot tick.
+    Connections {
+      target: view
+      function onInspectedSessionChanged() { stopTag.armed = false; endTag.armed = false }
+    }
 
     MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onClicked: function(mouse) { mouse.accepted = true } }
     ColumnLayout {
@@ -3378,7 +3453,7 @@ Item {
       PlainText { Layout.fillWidth: true; text: view.displayPath(sessionInspector.session.cwd || "") || "unknown project"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.subtitle; elide: Text.ElideMiddle }
       PlainText { Layout.fillWidth: true; text: view.displayTitle((sessionInspector.session.window || {}).title) || "no window title"; color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.bodySmall; elide: Text.ElideRight }
       PlainText { Layout.fillWidth: true; visible: (sessionInspector.session.hosts || []).length > 0; text: view.sessionHostDetail(sessionInspector.session); color: sessionInspector.tone; font.family: view.mono; font.pixelSize: Style.font.bodySmall; elide: Text.ElideRight }
-      PlainText { Layout.fillWidth: true; text: "CPU " + (sessionInspector.session.resources && sessionInspector.session.resources.cpuPct !== null ? sessionInspector.session.resources.cpuPct.toFixed(1) + "%" : "—") + "   ·   RAM " + ((sessionInspector.session.resources || {}).rss !== null ? view.desk.bytes((sessionInspector.session.resources || {}).rss) : "—") + "   ·   " + ((sessionInspector.session.resources || {}).processes !== null ? ((sessionInspector.session.resources || {}).processes || 0) : "—") + " PROCESSES" + ((sessionInspector.session.resources || {}).gpuMemory ? "   ·   GPU " + view.desk.bytes(sessionInspector.session.resources.gpuMemory) : ""); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
+      PlainText { Layout.fillWidth: true; text: view.sessionResourceLine(sessionInspector.session.resources, true); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
       PlainText {
         Layout.fillWidth: true
         text: {
@@ -3434,7 +3509,7 @@ Item {
           tone: view.desk.green
           MouseArea {
             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-            onClicked: if (view.desk.openProject(sessionInspector.session.cwd)) view.inspectedSession = null
+            onClicked: if (view.openProjectAndNavigate(sessionInspector.session.cwd)) view.inspectedSession = null
           }
         }
         Tag {
@@ -3450,7 +3525,7 @@ Item {
           visible: view.desk.canStopSession(sessionInspector.session)
           text: armed ? "CONFIRM STOP" : "STOP SESSION"
           tone: armed ? view.desk.red : view.desk.yellow
-          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { if (stopTag.armed) { view.desk.stopSession(sessionInspector.session); view.inspectedSession = null } else stopTag.armed = true } }
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { if (stopTag.armed) { view.desk.stopSession(sessionInspector.session); stopTag.armed = false; view.inspectedSession = null } else stopTag.armed = true } }
           Timer { interval: 4000; running: stopTag.armed; onTriggered: stopTag.armed = false }
         }
         // Any inspected session can be ended from here, not only a stale one:
@@ -3469,7 +3544,7 @@ Item {
             ? (endTag.live ? "CONFIRM: END " + String(sessionInspector.session.project || "THIS SESSION").toUpperCase() : "CONFIRM END (SIGTERM)")
             : "END PROCESS"
           tone: armed ? view.desk.red : (endTag.live ? view.desk.yellow : view.textDim)
-          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { if (endTag.armed) { view.desk.endProcess(sessionInspector.session); view.inspectedSession = null } else endTag.armed = true } }
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { if (endTag.armed) { view.desk.endProcess(sessionInspector.session); endTag.armed = false; view.inspectedSession = null } else endTag.armed = true } }
           Timer { interval: 4000; running: endTag.armed; onTriggered: endTag.armed = false }
         }
         Item { Layout.fillWidth: true }
@@ -3478,9 +3553,16 @@ Item {
     }
   }
 
+  MouseArea {
+    z: 100
+    anchors.fill: parent
+    visible: promptDrawer.visible && view.interactive
+    acceptedButtons: Qt.AllButtons
+    onClicked: view.selectedPrompt = null
+  }
   Rectangle {
     id: promptDrawer
-    z: 110
+    z: 101
     anchors.centerIn: parent
     visible: !!view.selectedPrompt && view.sectionEnabled("recent")
     width: Math.min(parent.width - view.gap * 4, Math.round(720 * Style.fontScale))
@@ -3506,7 +3588,7 @@ Item {
         spacing: Style.spacing.sm
         Tag { text: "COPY EXCERPT"; tone: view.desk.cyan; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.desk.copyText(promptDrawer.prompt.text) } }
         Tag { text: view.settings.promptPinned(view.promptKey(promptDrawer.prompt)) ? "UNPIN" : "PIN"; tone: view.desk.yellow; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.settings.togglePromptPin(view.promptKey(promptDrawer.prompt)) } }
-        Tag { visible: view.desk.canOpenProject(promptDrawer.prompt.project); text: "OPEN PROJECT"; tone: view.desk.green; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.desk.openProject(promptDrawer.prompt.project) } }
+        Tag { visible: view.desk.canOpenProject(promptDrawer.prompt.project); text: "OPEN PROJECT"; tone: view.desk.green; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (view.openProjectAndNavigate(promptDrawer.prompt.project)) view.selectedPrompt = null } }
         Item { Layout.fillWidth: true }
       }
       PlainText { visible: promptDrawer.group.length > 1; text: "SAME SESSION · " + promptDrawer.group.length + " RECENT PROMPTS"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }

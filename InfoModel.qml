@@ -17,16 +17,16 @@ Item {
   property string error: ""
   // Resolve the script itself so a missing trailing slash on a directory URL
   // cannot produce ".../nixfred.infomarchicollector.ts".
-  property string collectorPath: Qt.resolvedUrl("collector.ts").toString().replace(/^file:\/\//, "")
-  property string resumePath: Qt.resolvedUrl("resume-session.ts").toString().replace(/^file:\/\//, "")
-  property string sessionActionsPath: Qt.resolvedUrl("session-actions.ts").toString().replace(/^file:\/\//, "")
-  property string copyTextPath: Qt.resolvedUrl("copy-text.ts").toString().replace(/^file:\/\//, "")
-  property string ollamaControlPath: Qt.resolvedUrl("ollama-control.ts").toString().replace(/^file:\/\//, "")
-  property string containerControlPath: Qt.resolvedUrl("container-control.ts").toString().replace(/^file:\/\//, "")
-  property string previewPath: Qt.resolvedUrl("window-preview.ts").toString().replace(/^file:\/\//, "")
-  property string herdrFocusPath: Qt.resolvedUrl("herdr-focus.ts").toString().replace(/^file:\/\//, "")
-  property string orcaFocusPath: Qt.resolvedUrl("orca-focus.ts").toString().replace(/^file:\/\//, "")
-  property string stopPath: Qt.resolvedUrl("stop-session.ts").toString().replace(/^file:\/\//, "")
+  property string collectorPath: decodeURIComponent(Qt.resolvedUrl("collector.ts").toString().replace(/^file:\/\//, ""))
+  property string resumePath: decodeURIComponent(Qt.resolvedUrl("resume-session.ts").toString().replace(/^file:\/\//, ""))
+  property string sessionActionsPath: decodeURIComponent(Qt.resolvedUrl("session-actions.ts").toString().replace(/^file:\/\//, ""))
+  property string copyTextPath: decodeURIComponent(Qt.resolvedUrl("copy-text.ts").toString().replace(/^file:\/\//, ""))
+  property string ollamaControlPath: decodeURIComponent(Qt.resolvedUrl("ollama-control.ts").toString().replace(/^file:\/\//, ""))
+  property string containerControlPath: decodeURIComponent(Qt.resolvedUrl("container-control.ts").toString().replace(/^file:\/\//, ""))
+  property string previewPath: decodeURIComponent(Qt.resolvedUrl("window-preview.ts").toString().replace(/^file:\/\//, ""))
+  property string herdrFocusPath: decodeURIComponent(Qt.resolvedUrl("herdr-focus.ts").toString().replace(/^file:\/\//, ""))
+  property string orcaFocusPath: decodeURIComponent(Qt.resolvedUrl("orca-focus.ts").toString().replace(/^file:\/\//, ""))
+  property string stopPath: decodeURIComponent(Qt.resolvedUrl("stop-session.ts").toString().replace(/^file:\/\//, ""))
   // Read from manifest.json so the About panel can never drift from the
   // version the plugin actually ships as.
   property string version: ""
@@ -70,14 +70,15 @@ Item {
   // Omarchy's Color singleton gives fg/bg/accent/urgent/muted. The ANSI roles
   // (green/yellow/red/blue…) live in the theme's colors.toml; read them here
   // with fallbacks so any theme works even if it omits a key.
-  property color green: Commons.Color.accent
-  property color yellow: Commons.Color.foreground
-  property color red: Commons.Color.urgent
-  property color blue: Commons.Color.accent
-  property color magenta: Commons.Color.accent
-  property color cyan: Commons.Color.accent
-  property color themeBackground: Commons.Color.background
-  property color themeForeground: Commons.Color.foreground
+  property var parsedColors: ({})
+  property color green: root.parsedColors.green || root.parsedColors.color2 || Commons.Color.accent
+  property color yellow: root.parsedColors.yellow || root.parsedColors.color3 || Commons.Color.foreground
+  property color red: root.parsedColors.red || root.parsedColors.color1 || Commons.Color.urgent
+  property color blue: root.parsedColors.blue || root.parsedColors.color4 || Commons.Color.accent
+  property color magenta: root.parsedColors.magenta || root.parsedColors.color5 || Commons.Color.accent
+  property color cyan: root.parsedColors.cyan || root.parsedColors.color6 || Commons.Color.accent
+  property color themeBackground: root.parsedColors.background || Commons.Color.background
+  property color themeForeground: root.parsedColors.foreground || Commons.Color.foreground
 
   function parseColors(text) {
     var map = {}
@@ -86,23 +87,12 @@ Item {
       var m = lines[i].match(/^\s*([A-Za-z0-9_]+)\s*=\s*"?(#[0-9A-Fa-f]{6,8})"?/)
       if (m) map[m[1].toLowerCase()] = m[2]
     }
-    function pick(keys, fallback) {
-      for (var k = 0; k < keys.length; k++) if (map[keys[k]]) return map[keys[k]]
-      return fallback
-    }
-    green = pick(["green", "color2"], Commons.Color.accent)
-    yellow = pick(["yellow", "color3"], Commons.Color.foreground)
-    red = pick(["red", "color1"], Commons.Color.urgent)
-    blue = pick(["blue", "color4"], Commons.Color.accent)
-    magenta = pick(["magenta", "color5"], Commons.Color.accent)
-    cyan = pick(["cyan", "color6"], Commons.Color.accent)
-    themeBackground = pick(["background"], Commons.Color.background)
-    themeForeground = pick(["foreground"], Commons.Color.foreground)
+    root.parsedColors = map
   }
 
   FileView {
     id: manifestFile
-    path: Qt.resolvedUrl("manifest.json").toString().replace(/^file:\/\//, "")
+    path: decodeURIComponent(Qt.resolvedUrl("manifest.json").toString().replace(/^file:\/\//, ""))
     // `omarchy plugin update` rewrites manifest.json under a running shell.
     // Read once and the desk keeps reporting the version it started with,
     // which is the one number that must never be stale.
@@ -122,6 +112,7 @@ Item {
     watchChanges: true
     printErrors: false
     onLoaded: root.parseColors(text())
+    onLoadFailed: root.parseColors("")
     onFileChanged: reload()
   }
   // The theme dir is a symlink swap; watching the file alone can miss it.
@@ -264,15 +255,19 @@ Item {
       lastStderr += line.slice(0, Math.floor(added / 2))
       stderrBytes += added
     }
-    onRunningChanged: if (running) {
-      forceRun = root.forceRefreshArmed
-      root.forceRefreshArmed = false
-      outputBuffer = ""
-      outputBytes = 0
-      stderrBytes = 0
-      lastStderr = ""
-      protocolFailed = false
-      frameComplete = false
+    onRunningChanged: {
+      if (running) {
+        forceRun = root.forceRefreshArmed
+        root.forceRefreshArmed = false
+        outputBuffer = ""
+        outputBytes = 0
+        stderrBytes = 0
+        lastStderr = ""
+        protocolFailed = false
+        frameComplete = false
+      } else {
+        collectorKill.stop()
+      }
     }
     stdout: SplitParser {
       splitMarker: "\n"
@@ -283,6 +278,7 @@ Item {
       onRead: function(line) { collector.acceptStderr(line) }
     }
     onExited: function(exitCode) {
+      collectorKill.stop()
       if (collector.forceRun && !root.forceRefreshArmed) root.hardRefreshing = false
       if (collector.protocolFailed) {
         if (root.forceRefreshArmed) root.startCollector()
@@ -436,7 +432,8 @@ Item {
   // costs the jump, never a shell escape.
   function focusFleetSession(host, tmux) {
     var alias = String(host || "")
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/.test(alias)) return false
+    var ipv6 = alias.indexOf(":") >= 0 && /^[0-9A-Fa-f:]{2,45}$/.test(alias)
+    if (!ipv6 && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/.test(alias)) return false
     var handle = tmux || {}
     var name = /^[A-Za-z0-9_.:@%+=-]{1,64}$/
     var session = String(handle.session || "")
@@ -458,7 +455,7 @@ Item {
     remote += "; exec tmux attach-session -t '" + session + "'"
     // No "--" before the command: xdg-terminal-exec takes it directly, the way
     // resume-session.ts already launches a provider CLI.
-    Quickshell.execDetached(["uwsm-app", "--", "xdg-terminal-exec", "ssh", "-t", alias, remote])
+    Quickshell.execDetached(["uwsm-app", "--", "xdg-terminal-exec", "ssh", "-t", "--", alias, remote])
     return true
   }
 
@@ -466,11 +463,12 @@ Item {
   // by the REMOTE card, whose agents have no window here to focus.
   function focusWorkspace(workspace) {
     var ws = String(workspace || "")
-    if (!/^[1-9][0-9]?$/.test(ws)) return
+    if (!/^[1-9][0-9]?$/.test(ws)) return false
     if (root.snap && root.snap.hyprLua)
       Quickshell.execDetached(["hyprctl", "dispatch", 'hl.dsp.focus({ workspace = ' + ws + ' })'])
     else
       Quickshell.execDetached(["hyprctl", "dispatch", "workspace", ws])
+    return true
   }
 
   // An agent inside tmux may live on a window/pane the client is not showing.
@@ -638,7 +636,7 @@ Item {
   }
 
   function canResume(provider, sessionId) {
-    var supported = ["claude", "codex", "grok", "opencode", "claude-attach"]
+    var supported = ["claude", "codex", "grok", "hermes", "opencode", "pi", "omp", "muse", "cursor", "claude-attach"]
     return supported.indexOf(String(provider || "").toLowerCase()) >= 0 &&
       /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/.test(String(sessionId || ""))
   }

@@ -134,16 +134,54 @@ const VERSION_DEPENDENT: [RegExp, string | null][] = [
   // anonymous QtObjects in Omarchy's Commons/Style.qml. Every token below exists
   // at runtime (284 reads across the plugin); only the linter's view changed.
   [/Member "(xs|sm|md|lg|xl|caption|body)" not found on type "QObject" \[missing-property\]$/, null],
+  // Qt 6.12.1 added a JS style lint for `var` inside `for`/`if`/`try` blocks.
+  // It is a hoisting style hint, not an unresolved name or missing property.
+  [/\[block-scope-var-declaration\]$/, null],
 ];
 function versionDependent(file: string, line: string): boolean {
   return VERSION_DEPENDENT.some(([re, only]) => (only === null || only === file) && re.test(line.trim()));
 }
+// Parse real qmllint Warning:/Error: diagnostics (including multi-line ones
+// whose `[category]` sits on a continuation line) without miscounting indented
+// source snippets that happen to end with `[0]` or `[key]`.
+function parseQmllintFindings(output: string): string[] {
+  const lines = output.split("\n");
+  const findings: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^(Warning|Error):\s/.test(lines[i])) continue;
+    let msg = lines[i].trim();
+    while (
+      !/\[[A-Za-z0-9_.-]+\]$/.test(msg) &&
+      i + 1 < lines.length &&
+      lines[i + 1].trim() &&
+      !/^(Warning|Error):\s/.test(lines[i + 1])
+    ) {
+      i++;
+      msg += " " + lines[i].trim();
+    }
+    if (/\[[A-Za-z0-9_.-]+\]$/.test(msg)) findings.push(msg);
+  }
+  return findings;
+}
 
-const QMLLINT = ["/usr/lib/qt6/bin/qmllint", "/usr/bin/qmllint"].find(p => existsSync(p)) || "";
+const QMLLINT = [
+  Bun.which("qmllint"),
+  Bun.which("qmllint6"),
+  "/usr/lib/qt6/bin/qmllint",
+  "/usr/bin/qmllint",
+  "/usr/lib/qt6/bin/qmllint6",
+  "/usr/bin/qmllint6",
+  "/usr/lib/x86_64-linux-gnu/qt6/bin/qmllint",
+  "/usr/lib/aarch64-linux-gnu/qt6/bin/qmllint",
+].find((p): p is string => !!p && existsSync(p)) || "";
 // `qs.X` resolves to <shell root>/X, so the import root must contain a "qs".
 const SHELL_ROOT = [process.env.OMARCHY_PATH ? join(process.env.OMARCHY_PATH, "shell") : "", "/usr/share/omarchy/shell"]
   .find(p => p && existsSync(join(p, "Commons", "qmldir"))) || "";
-const QT_QML = ["/usr/lib/qt6/qml"].find(p => existsSync(p)) || "";
+const QT_QML = [
+  "/usr/lib/qt6/qml",
+  "/usr/lib/x86_64-linux-gnu/qt6/qml",
+  "/usr/lib/aarch64-linux-gnu/qt6/qml",
+].find(p => existsSync(p)) || "";
 
 const files = readdirSync(import.meta.dir).filter(n => n.endsWith(".qml")).sort();
 
@@ -161,15 +199,13 @@ describe("QML resolves against its real imports", () => {
   });
 
   for (const name of files) {
-    test(`${name} introduces no new unresolved names`, () => {
-      if (!runnable) return;
+    test.skipIf(!runnable)(`${name} introduces no new unresolved names`, () => {
       const root = mkdtempSync(join(tmpdir(), "infomarchy-qml-"));
       try {
         symlinkSync(SHELL_ROOT, join(root, "qs"));
         const run = Bun.spawnSync([QMLLINT, "-I", root, "-I", QT_QML, join(import.meta.dir, name)]);
         const output = run.stdout.toString() + run.stderr.toString();
-        const findings = output.split("\n")
-          .filter(line => /\[[a-z0-9-]+\]$/.test(line.trim()))
+        const findings = parseQmllintFindings(output)
           .filter(line => !versionDependent(name, line));
         const ceiling = CEILINGS[name];
         // A file nobody recorded a ceiling for must not slip through unchecked.

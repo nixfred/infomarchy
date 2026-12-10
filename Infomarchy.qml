@@ -43,9 +43,27 @@ Scope {
   // the overlay (a separate Scope with its own InfoModel) sees the same mode,
   // and the file is removed on every shell start.
   property bool demoMode: false
-  // The desk view on the primary screen, for the geometry IPC.
-  property var deskView: null
-  readonly property string demoMarkerPath: (Quickshell.env("XDG_RUNTIME_DIR") || ("/run/user/" + Quickshell.env("UID"))) + "/infomarchy-demo"
+  // Live desk views across connected outputs, updated on monitor hotplug.
+  property var deskViews: []
+  function registerDeskView(v) {
+    if (!v) return
+    if (deskViews.indexOf(v) < 0) deskViews = deskViews.concat([v])
+  }
+  function unregisterDeskView(v) {
+    var next = deskViews.filter(function(item) { return item && item !== v })
+    if (next.length !== deskViews.length) deskViews = next
+  }
+  function activeDeskView() {
+    var first = null
+    for (var i = 0; i < deskViews.length; i++) {
+      var v = deskViews[i]
+      if (!v) continue
+      if (!first) first = v
+      if (v.visible) return v
+    }
+    return first
+  }
+  readonly property string demoMarkerPath: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/infomarchy-demo" : "/tmp/infomarchy-demo"
   Process { id: demoMarkerWriter; property var pending: []; command: pending }
   function publishDemoMarker(on) {
     demoMarkerWriter.pending = on ? ["touch", root.demoMarkerPath] : ["rm", "-f", root.demoMarkerPath]
@@ -69,7 +87,7 @@ Scope {
     active: dashboardSettings.ready && (dashboardSettings.dashboardVisible || dashboardSettings.notificationsEnabled || dashboardSettings.webEnabled)
   }
   InfoSettings { id: dashboardSettings }
-  readonly property string webServerPath: Qt.resolvedUrl("web-server.ts").toString().replace(/^file:\/\//, "")
+  readonly property string webServerPath: decodeURIComponent(Qt.resolvedUrl("web-server.ts").toString().replace(/^file:\/\//, ""))
   property bool webRetryPause: false
   function retryWebSetup() {
     if (!dashboardSettings.webEnabled || webServer.running || webRetryPause) return
@@ -160,13 +178,43 @@ Scope {
   // puts it above the cover, and comes back down to the Background layer when
   // the cover closes, which puts it above OWE's surface there. A second theme
   // switch during an intro maps a second cover, and the desk goes up again.
-  property bool coverUp: false
+  property int coverCount: 0
+  readonly property bool coverUp: coverCount > 0
   // The close event is the signal. This is only for a cover that never closes.
-  Timer { id: coverTimeout; interval: 10000; onTriggered: root.coverUp = false }
-  // This plugin's own maps and unmaps raise the same events. Shell start also
-  // maps a cover that no intro follows.
+  Timer { id: coverTimeout; interval: 10000; onTriggered: root.coverCount = 0 }
+  // This plugin's own maps raise openlayer; own unmaps raise closelayer.
+  // Keep them separate so unmapping due to coverUp never drops an external
+  // cover's closelayer. Shell start also maps a cover that no intro follows.
   Timer { id: ownMapGuard; interval: 5000; running: true }
-  function noteOwnMap() { if (!ownMapGuard.running) ownMapGuard.interval = 500; ownMapGuard.restart() }
+  property int ownClosePending: 0
+  Timer { id: ownCloseGuard; interval: 500; onTriggered: root.ownClosePending = 0 }
+  function noteOwnMap(mapped) {
+    if (mapped === false) {
+      ownClosePending = ownClosePending + 1
+      ownCloseGuard.restart()
+      return
+    }
+    if (!ownMapGuard.running) ownMapGuard.interval = 500
+    ownMapGuard.restart()
+  }
+  function handleLayerEvent(name, data) {
+    if (data !== "omarchy-background") return
+    if (name === "openlayer") {
+      if (ownMapGuard.running) return
+      coverCount = coverCount + 1
+      coverTimeout.restart()
+    } else if (name === "closelayer") {
+      if (ownClosePending > 0) {
+        ownClosePending = ownClosePending - 1
+        if (ownClosePending === 0) ownCloseGuard.stop()
+        return
+      }
+      if (coverCount > 0) {
+        coverCount = Math.max(0, coverCount - 1)
+        if (coverCount === 0) coverTimeout.stop()
+      }
+    }
+  }
   // A suspend call with no cover seen first, as at login while the guard above
   // is running, leaves the desk wherever OWE's surface happens to stack. The
   // Bottom layer is above it for certain.
@@ -174,16 +222,7 @@ Scope {
   onSuspendedChanged: suspendedWithoutCover = suspended && !coverUp
   Connections {
     target: Hyprland
-    function onRawEvent(event) {
-      if (event.data !== "omarchy-background" || ownMapGuard.running) return
-      if (event.name === "openlayer") {
-        root.coverUp = true
-        coverTimeout.restart()
-      } else if (event.name === "closelayer" && root.coverUp) {
-        root.coverUp = false
-        coverTimeout.stop()
-      }
-    }
+    function onRawEvent(event) { root.handleLayerEvent(event.name, event.data) }
   }
   // What the surface paints: nothing of its own while something else draws the
   // wallpaper under it.
@@ -195,6 +234,18 @@ Scope {
 
   function trackBackground(path) {
     root.background = String(path || "").trim()
+  }
+
+  function notificationBody(event, privacy) {
+    var raw = String((event || {}).body || "AI session changed")
+    if (privacy) {
+      raw = raw.split(" · ")[0].replace(/\/home\/[^\/\s]+/g, "~").replace(/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/g, "user@host")
+      if (!raw || raw === "~" || raw === "/") {
+        var provider = infoModel.providerLabel((event || {}).provider || "")
+        raw = provider ? provider + " session" : "AI session"
+      }
+    }
+    return infoModel.plainText(raw, 240)
   }
 
   function dispatchNotifications() {
@@ -210,7 +261,7 @@ Scope {
       if (!dashboardSettings.notificationsAllowed(String(event.provider || ""), stamp)) continue
       if (!dashboardSettings.claimNotificationEvent(key, stamp)) continue
       var title = infoModel.plainText(event.title || "Infomarchy", 100)
-      var body = infoModel.plainText(event.body || "AI session changed", 240)
+      var body = root.notificationBody(event, dashboardSettings.privacyMode)
       var urgency = event.urgency === "normal" ? "normal" : "low"
       Quickshell.execDetached([
         "omarchy-notification-send", "--app-name", "Infomarchy", "-u", urgency, "-t", "8000",
@@ -270,6 +321,12 @@ Scope {
     onExited: root.refreshBackground()
   }
 
+  Process {
+    id: webCidrsProc
+    property var pending: []
+    command: pending
+  }
+
   // Same contract as the built-in background plugin, so the CLI keeps working.
   IpcHandler {
     target: "background"
@@ -308,10 +365,12 @@ Scope {
         if (/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(parts[i])) cidrs.push(parts[i])
       }
       if (!cidrs.length) return
-      webDisable.pending = ["bun", root.webServerPath, "cidrs"].concat(cidrs)
-      webDisable.running = true
+      var proc = webCidrsProc
+      proc.pending = ["bun", root.webServerPath, "cidrs"].concat(cidrs)
+      proc.running = false
+      proc.running = true
     }
-    function geometry(): string { return root.deskView ? root.deskView.geometryReport() : "{}" }
+    function geometry(): string { var v = root.activeDeskView(); return v ? v.geometryReport() : "{}" }
     function setSection(id: string, v: string): void { dashboardSettings.setSection(id, ["1", "true", "on", "yes"].indexOf(String(v).toLowerCase()) >= 0) }
     function toggleSection(id: string): void { dashboardSettings.toggleSection(id) }
     function setWebSection(id: string, v: string): void { dashboardSettings.setWebSection(id, ["1", "true", "on", "yes"].indexOf(String(v).toLowerCase()) >= 0) }
@@ -333,8 +392,9 @@ Scope {
     function getModuleStrip(): string { return dashboardSettings.moduleStrip }
     // The drawer, when the strip itself is hidden. Sections still live there.
     function openSettings(): string {
-      if (!root.deskView) return "no desk"
-      root.deskView.settingsOpen = true
+      var v = root.activeDeskView()
+      if (!v) return "no desk"
+      v.settingsOpen = true
       return "open"
     }
     function toggleSessionSort(): void { dashboardSettings.cycleSessionSort() }
@@ -363,10 +423,10 @@ Scope {
       // Passthrough unmaps while the desk is hidden so this surface does not
       // eat clicks meant for the wallpaper plugin underneath. Map only after
       // settings load, so the first map already uses the saved layer.
-      visible: dashboardSettings.ready && !remapGuard.remapping && !(root.passthrough && !dashboardSettings.dashboardVisible)
+      visible: dashboardSettings.ready && !remapGuard.remapping && !(root.passthrough && !panel.cardsShownHere)
       anchors { top: true; bottom: true; left: true; right: true }
       color: root.passthrough ? "transparent" : infoModel.themeBackground
-      onVisibleChanged: root.noteOwnMap()
+      onVisibleChanged: root.noteOwnMap(visible)
       WlrLayershell.namespace: "omarchy-background"
       WlrLayershell.layer: root.raised ? WlrLayer.Bottom : WlrLayer.Background
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
@@ -385,11 +445,7 @@ Scope {
       // must never be the reason the dashboard is missing.
       readonly property bool deskWorkspaceMatches: dashboardSettings.deskWorkspace === 0
         || !visibleWorkspace || visibleWorkspace.id === dashboardSettings.deskWorkspace
-
-      // A wallpaper's sound track plays from one output only, or every monitor
-      // layers its own copy of it. Same rule the built-in renderer uses.
-      readonly property bool firstScreen: Quickshell.screens.length > 0
-        && String(Quickshell.screens[0].name || "") === String(modelData.name || "")
+      readonly property bool cardsShownHere: dashboardSettings.ready && dashboardSettings.dashboardVisible && panel.deskWorkspaceMatches
 
       // Re-places this surface when its monitor moves. Loaded by file, see
       // RemapGuard.qml: Omarchy dropped the type it wraps for Hyprland 0.57.
@@ -425,18 +481,18 @@ Scope {
         triggeredOnStart: true
         // Only the visible dashboard reads the reservation (leftMargin below),
         // so a hidden desk must not fork hyprctl every 1.5 s per monitor.
-        running: dashboardSettings.ready && dashboardSettings.dashboardVisible
+        running: panel.cardsShownHere
         repeat: true
         onTriggered: if (!stageStateProc.running) stageStateProc.running = true
         onRunningChanged: if (!running) panel.stageState = null
       }
 
-      // Dimming belongs to the dashboard. When SUPER+I hides it, restore the
-      // wallpaper to full brightness instead of leaving an invisible shade.
+      // Dimming belongs to the dashboard. When SUPER+I hides it or a pinned
+      // workspace is elsewhere, restore the wallpaper to full brightness.
       // It is carried by the wrapper so a still and a video dim alike.
       Item {
         anchors.fill: parent
-        opacity: dashboardSettings.ready && dashboardSettings.dashboardVisible ? root.wallpaperOpacity : 1.0
+        opacity: panel.cardsShownHere ? root.wallpaperOpacity : 1.0
         Behavior on opacity { NumberAnimation { duration: 300 } }
 
         // An Image cannot decode a video, and handing it one only logs
@@ -445,11 +501,11 @@ Scope {
         WaveWallpaper {
           anchors.fill: parent
           visible: !root.passthrough
-          source: root.videoBackground ? "" : root.imageUrl(root.background)
+          source: root.passthrough ? "" : root.imageUrl(root.background)
           fillMode: Image.PreserveAspectCrop
           asynchronous: true
           cache: true
-          playing: !panel.fullscreenHere
+          playing: !root.passthrough && !panel.fullscreenHere
         }
       }
 
@@ -457,7 +513,7 @@ Scope {
       // plugin for a still, OWE's layer for a video.
       Rectangle {
         anchors.fill: parent
-        visible: dashboardSettings.ready && root.passthrough && dashboardSettings.dashboardVisible
+        visible: root.passthrough && panel.cardsShownHere
         color: infoModel.themeBackground
         opacity: Math.max(0, Math.min(1, 1 - root.wallpaperOpacity))
       }
@@ -495,13 +551,14 @@ Scope {
         rightInset: root.barEdgeInsets.right
         bottomInset: root.barEdgeInsets.bottom
         leftInset: root.barEdgeInsets.left
-        Component.onCompleted: if (!root.deskView) root.deskView = this
+        Component.onCompleted: root.registerDeskView(this)
+        Component.onDestruction: root.unregisterDeskView(this)
         // The cards, not the wallpaper: a background layer belongs to an
         // output and is drawn under every workspace on it, so pinning the desk
         // to one workspace has to be done here rather than on the surface.
         // Hiding the PanelWindow instead would take the wallpaper with it and
         // leave the other workspaces on the flat theme colour.
-        visible: dashboardSettings.ready && dashboardSettings.dashboardVisible && panel.deskWorkspaceMatches
+        visible: panel.cardsShownHere
       }
     }
   }

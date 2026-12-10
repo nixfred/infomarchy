@@ -18,7 +18,7 @@ Scope {
   FileView {
     id: demoMarker
     property bool present: false
-    path: (Quickshell.env("XDG_RUNTIME_DIR") || ("/run/user/" + Quickshell.env("UID"))) + "/infomarchy-demo"
+    path: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/infomarchy-demo" : "/tmp/infomarchy-demo"
     watchChanges: true
     printErrors: false
     onLoaded: present = true
@@ -62,7 +62,7 @@ Scope {
   property int settingsRequest: 0
   function setModuleStrip(v) { return dashboardSettings.setModuleStrip(v) ? "ok" : "usage: setModuleStrip always|compact|overlay|hover|never" }
   function getModuleStrip() { return dashboardSettings.moduleStrip }
-  function openSettings() { settingsRequest = settingsRequest + 1; return "open" }
+  function openSettings() { if (!opened) open(); settingsRequest = settingsRequest + 1; return "open" }
 
   Variants {
     model: Quickshell.screens
@@ -70,13 +70,15 @@ Scope {
       id: panel
       required property var modelData
       screen: modelData
+      readonly property bool overlayOpened: root.opened
+      onOverlayOpenedChanged: if (!overlayOpened) infoView.closeModals()
       visible: root.opened && !remapGuard.remapping
       anchors { top: true; bottom: true; left: true; right: true }
       color: "transparent"
-      updatesEnabled: root.opened
+      updatesEnabled: panel.overlayOpened
       WlrLayershell.namespace: "infomarchy-overlay"
       WlrLayershell.layer: WlrLayer.Overlay
-      WlrLayershell.keyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+      WlrLayershell.keyboardFocus: panel.overlayOpened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
       // Respect the bar's reserved strip instead of covering it.
       exclusionMode: ExclusionMode.Normal
 
@@ -106,13 +108,13 @@ Scope {
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
             cache: true
-            playing: root.opened
+            playing: panel.overlayOpened
           }
         }
-        focus: root.opened
-        // Esc closes ABOUT first, then the overlay — one panel deep, so a
-        // reader who opened it does not lose the whole desk on the way out.
-        Keys.onEscapePressed: { if (infoView.settingsOpen) infoView.settingsOpen = false; else if (infoView.aboutOpen) infoView.aboutOpen = false; else root.close() }
+        focus: panel.overlayOpened
+        // Esc closes one drawer/modal at a time before closing the overlay:
+        // prompt drawer -> session inspector -> settings -> about -> overlay.
+        Keys.onEscapePressed: { if (infoView.selectedPrompt) infoView.selectedPrompt = null; else if (infoView.liveInspectedSession) infoView.inspectedSession = null; else if (infoView.settingsOpen) infoView.settingsOpen = false; else if (infoView.aboutOpen) infoView.aboutOpen = false; else root.close() }
         Keys.onPressed: function(event) {
           if ((event.modifiers & Qt.MetaModifier) && event.key === Qt.Key_I) {
             if (event.modifiers & Qt.ShiftModifier) {
@@ -123,6 +125,7 @@ Scope {
           }
           // Plain keys only: Ctrl/Alt chords belong to other tools and must not toggle sections.
           if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier)) return
+          if (!dashboardSettings.dashboardVisible || infoView.settingsOpen || infoView.aboutOpen || infoView.liveInspectedSession || infoView.selectedPrompt) return
           if (event.key >= Qt.Key_0 && event.key <= Qt.Key_9) { var i = event.key === Qt.Key_0 ? 9 : event.key - Qt.Key_1; var def = dashboardSettings.definitions[i]; if (def) dashboardSettings.toggleSection(def.id); event.accepted = true; return }
           if (event.key === Qt.Key_J || event.key === Qt.Key_Down) { infoView.keyboardStep(1); event.accepted = true; return }
           if (event.key === Qt.Key_K || event.key === Qt.Key_Up) { infoView.keyboardStep(-1); event.accepted = true; return }
@@ -147,6 +150,7 @@ Scope {
           // SUPER+I applies here too: hidden dashboard = plain wallpaper, same as the desk.
           visible: dashboardSettings.ready && dashboardSettings.dashboardVisible
           onNavigated: root.close()
+          onModalOpenChanged: if (!modalOpen && panel.overlayOpened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
         }
       }
     }

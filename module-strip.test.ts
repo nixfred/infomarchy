@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "fs";
+import { mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { patchDashboard } from "./dashboard-state";
@@ -91,15 +91,20 @@ describe("module strip mode", () => {
     expect(settings).toContain('moduleStrip = "always"');
     expect(settings).toContain("persist({ moduleStrip: moduleStrip })");
     expect(state).toContain('if (key === "moduleStrip") return value === "always" || value === "compact" || value === "overlay" || value === "hover" || value === "never";');
-    const dir = join(mkdtempSync(join(tmpdir(), "infomarchy-strip-")), "infomarchy");
-    for (const mode of ["always", "compact", "overlay", "hover", "never"]) {
-      expect(patchDashboard(dir, { moduleStrip: mode })).toBe(true);
+    const tmp = mkdtempSync(join(tmpdir(), "infomarchy-strip-"));
+    const dir = join(tmp, "infomarchy");
+    try {
+      for (const mode of ["always", "compact", "overlay", "hover", "never"]) {
+        expect(patchDashboard(dir, { moduleStrip: mode })).toBe(true);
+      }
+      for (const bad of ["hovering", "ALWAYS", "", "always "]) {
+        expect(patchDashboard(dir, { moduleStrip: bad })).toBe(false);
+      }
+      const saved = JSON.parse(readFileSync(join(dir, "dashboard.json"), "utf8"));
+      expect(saved.moduleStrip).toBe("never");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
-    for (const bad of ["hovering", "ALWAYS", "", "always "]) {
-      expect(patchDashboard(dir, { moduleStrip: bad })).toBe(false);
-    }
-    const saved = JSON.parse(readFileSync(join(dir, "dashboard.json"), "utf8"));
-    expect(saved.moduleStrip).toBe("never");
   });
 
   test("the row hides without reserving height, and compact drops the shortcut hints", () => {
@@ -125,9 +130,10 @@ describe("module strip mode", () => {
   test("IPC persists the mode and can open the drawer when the strip is gone", () => {
     expect(service).toContain('function setModuleStrip(v: string): string { return dashboardSettings.setModuleStrip(v) ? "ok" : "usage: setModuleStrip always|compact|overlay|hover|never" }');
     expect(service).toContain("function getModuleStrip(): string { return dashboardSettings.moduleStrip }");
-    expect(service).toContain("root.deskView.settingsOpen = true");
+    expect(service).toContain("var v = root.activeDeskView()");
+    expect(service).toContain("v.settingsOpen = true");
     expect(service).toContain('return "open"');
-    expect(overlay).toContain('function openSettings() { settingsRequest = settingsRequest + 1; return "open" }');
+    expect(overlay).toContain('function openSettings() { if (!opened) open(); settingsRequest = settingsRequest + 1; return "open" }');
     expect(overlay).toContain("function onSettingsRequestChanged() { infoView.settingsOpen = true }");
   });
 });

@@ -3,9 +3,18 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs
 import { tmpdir } from "os";
 import { join } from "path";
 
-test("heatmaps fit wide, medium and narrow layouts and recover when modules toggle", () => {
-  const runner = "/usr/lib/qt6/bin/qmltestrunner";
-  if (!existsSync(runner)) { console.warn("heatmap-layout: SKIPPED (qmltestrunner not installed)"); return; }
+const RUNNER = [
+  Bun.which("qmltestrunner"),
+  Bun.which("qmltestrunner6"),
+  "/usr/lib/qt6/bin/qmltestrunner",
+  "/usr/bin/qmltestrunner",
+  "/usr/lib/qt6/bin/qmltestrunner6",
+  "/usr/bin/qmltestrunner6",
+  "/usr/lib/x86_64-linux-gnu/qt6/bin/qmltestrunner",
+  "/usr/lib/aarch64-linux-gnu/qt6/bin/qmltestrunner",
+].find((path): path is string => !!path && existsSync(path)) || "";
+
+test.skipIf(!RUNNER)("heatmaps fit wide, medium and narrow layouts and recover when modules toggle", () => {
   const source = readFileSync(join(import.meta.dir, "InfoView.qml"), "utf8");
   const block = source.slice(source.indexOf("        // ---- heatmaps:"), source.indexOf("        // ---- recent prompts"));
   // Exercise the real GridLayout and each card's real attached layout
@@ -80,7 +89,10 @@ Item {
   }
 }
 `);
-    const result = Bun.spawnSync([runner, "-platform", "offscreen", "-input", directory], { timeout: 15_000 });
+    const result = Bun.spawnSync([RUNNER, "-platform", "offscreen", "-input", directory], {
+      env: { ...process.env, QT_QPA_PLATFORM: "offscreen", QT_QUICK_BACKEND: "software" },
+      timeout: 15_000,
+    });
     expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
