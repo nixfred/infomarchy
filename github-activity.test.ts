@@ -150,7 +150,7 @@ describe("github store", () => {
     store.commits.future = [now + 2 * hour, "a/b"];
     store.events["9"] = [now - 10 * day, "pr", "a/b"];
     store.coveredFrom = now - 30 * day;
-    store.backfill = { from: now - 30 * day, to: now - 20 * day, page: 2, fetched: 100 };
+    store.backfill = { from: now - 30 * day, to: now - 20 * day, end: now - 20 * day, page: 2, fetched: 100 };
     pruneGithubStore(store, now);
     expect(Object.keys(store.commits)).toEqual(["kept"]);
     expect(store.events).toEqual({});
@@ -194,6 +194,24 @@ describe("github store", () => {
     expect(cells[activityCellIndex(stamp, days)]).toEqual([3, { commit: 2, pr: 1 }, { "nixfred/blip": 2, "nixfred/atmos": 1 }]);
     expect(cells.reduce((sum, cell) => sum + cell[0], 0)).toBe(4);
     expect(githubCounts(store, days[6], days[0])).toEqual({ commit: { today: 0, week: 2 }, pr: { today: 0, week: 1 }, comment: { today: 1, week: 1 } });
+  });
+
+  test("near-midnight clock-skewed rows into tomorrow are excluded from both cells and counts", () => {
+    const nearMidnight = new Date(2026, 8, 5, 23, 59, 58, 0).getTime();
+    const midnightDays = localDayStarts(nearMidnight, 7);
+    const tomorrow = new Date(2026, 8, 6, 0, 0, 3, 0).getTime();
+    const store = readyStore({ fetchedAt: nearMidnight, commitsAt: nearMidnight });
+    store.commits.aaaaaaa = [nearMidnight - 10_000, "nixfred/blip"];
+    store.commits.bbbbbbb = [tomorrow, "nixfred/blip"]; // +5s clock skew past local midnight
+    store.events["10"] = [tomorrow, "pr", "nixfred/blip"];
+
+    const snapshot = githubSnapshot(store, nearMidnight, midnightDays, activityCellIndex, true);
+    const cellTotal = snapshot.cells.reduce((sum, cell) => sum + cell[0], 0);
+    const countTotal = Object.values(snapshot.counts).reduce((sum, row) => sum + row.week, 0);
+    expect(cellTotal).toBe(1);
+    expect(countTotal).toBe(1);
+    expect(snapshot.counts).toEqual({ commit: { today: 1, week: 1 } });
+    expect(githubCounts(store, midnightDays[6], midnightDays[0])).toEqual({ commit: { today: 1, week: 1 } });
   });
 });
 
@@ -418,5 +436,58 @@ describe("github refresh", () => {
     expect(snapshot).toMatchObject({ state: "ok", login: "nixfred", coverage: "complete", days, error: "" });
     expect(snapshot.cells).toHaveLength(168);
     expect(snapshot.cells[activityCellIndex(now - hour, days)]).toEqual([1, { commit: 1 }, { "nixfred/blip": 1 }]);
+  });
+
+  test("filtering out invalid rows on a full 100-item page does not terminate commit or event pagination early", async () => {
+    const commitPage1: Array<[string, number, string]> = Array.from({ length: 99 }, (_, i) => [sha(5000 + i), now - i * minute, "nixfred/blip"]);
+    commitPage1.push(["not-a-sha!", now - 99 * minute, "nixfred/blip"]);
+    const commitPage2: Array<[string, number, string]> = [[sha(6000), now - 200 * minute, "nixfred/blip"]];
+
+    const eventPage1: Array<[string, string, number, string]> = Array.from({ length: 99 }, (_, i) => [String(2000 - i), "IssuesEvent", now - i * minute, "nixfred/blip"]);
+    eventPage1.push(["bad-id", "IssuesEvent", now - 99 * minute, "nixfred/blip"]);
+    const eventPage2: Array<[string, string, number, string]> = [["1800", "PullRequestEvent", now - 150 * minute, "nixfred/blip"]];
+
+    const gh = runner({
+      events: page => page === 1 ? eventsJson(eventPage1) : page === 2 ? eventsJson(eventPage2) : "[]",
+      commits: (_range, page) => page === 1 ? commitsJson(commitPage1, 101) : page === 2 ? commitsJson(commitPage2, 101) : commitsJson([], 101),
+    });
+    const store = readyStore({ newestEventId: "1000" });
+    await refreshGithubActivity(store, now, gh.run);
+
+    expect(gh.eventCalls()).toHaveLength(2);
+    expect(store.events["1800"]).toBeDefined();
+    expect(Object.keys(store.events)).toHaveLength(100);
+    expect(store.commits[sha(6000)]).toBeDefined();
+    expect(Object.keys(store.commits)).toHaveLength(100);
+    expect(store.forward).toBeNull();
+    expect(store.error).toBe("");
+  });
+
+  test("a walk at page 10 clamps its batch to page 10 and never requests invalid page 11", async () => {
+    const requestedPages: number[] = [];
+    const page10Rows: Array<[string, number, string]> = Array.from({ length: 100 }, (_, i) => [sha(7000 + i), now - 2 * hour - i * minute, "nixfred/blip"]);
+    const gh = runner({
+      events: () => "[]",
+      commits: (_range, page) => {
+        requestedPages.push(page);
+        if (page > 10) return ""; // Simulates GitHub HTTP 422 on page > 10
+        return commitsJson(page10Rows, 1200);
+      },
+    });
+    const store = readyStore({
+      forward: { from: now - day, to: now, end: now, page: 10, fetched: 900 },
+    });
+    await refreshGithubActivity(store, now, gh.run);
+
+    expect(requestedPages).toEqual([10]);
+    expect(store.error).toBe("");
+    // After consuming page 10 of 1200, walk restarts at page 1 beneath the oldest fetched commit.
+    expect(store.forward).toEqual({
+      from: now - day,
+      to: now - 2 * hour - 99 * minute,
+      end: now,
+      page: 1,
+      fetched: 0,
+    });
   });
 });

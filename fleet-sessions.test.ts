@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   emptyFleetSessionStore, fleetSessionRowFromLocal, fleetSessionsEnabled, fleetSessionsPayload,
   fleetSessionsRefreshDue, hostRefreshDue, mergeFleetSessions, normalizeSession, normalizeTmux,
@@ -54,12 +57,31 @@ describe("parseSessions", () => {
     const mixed = { sessions: [{ pid: 7 }, { provider: "codex", pid: 8 }, "nope", null] };
     expect(parseSessions(JSON.stringify(mixed)).sessions.map(s => s.provider)).toEqual(["codex"]);
   });
+
+  test("valid JSON containing the unsupported marker text is parsed as ok, not unsupported", () => {
+    const payload = JSON.stringify({
+      v: 1,
+      sessions: [{
+        provider: "claude",
+        pid: 101,
+        project: "FLEET_SESSIONS_UNSUPPORTED",
+        attention: "waiting",
+        attentionReason: "debugging FLEET_SESSIONS_UNSUPPORTED sentinel",
+      }],
+    });
+    const parsed = parseSessions(payload);
+    expect(parsed.status).toBe("ok");
+    expect(parsed.sessions).toHaveLength(1);
+    expect(parsed.sessions[0].project).toBe("FLEET_SESSIONS_UNSUPPORTED");
+  });
 });
 
 describe("normalizing what a remote claims", () => {
   test("an unknown attention state becomes no signal, never a surprise on the desk", () => {
     expect(normalizeSession({ provider: "claude", attention: "EXPLODING" })?.attention).toBe("");
     expect(normalizeSession({ provider: "claude", attention: "waiting" })?.attention).toBe("waiting");
+    expect(normalizeSession({ provider: "claude", attention: "blocked" })?.attention).toBe("blocked");
+    expect(normalizeSession({ provider: "claude", attention: "done" })?.attention).toBe("done");
   });
 
   test("a reason without a state is dropped — it would render as an unexplained glow", () => {
@@ -127,7 +149,57 @@ describe("the privacy boundary", () => {
 
 describe("the probe command", () => {
   test("falls back to ~/.bun/bin/bun, which a non-interactive ssh does not have on PATH", () => {
-    expect(probeCommand(remoteCollectorPath({}))).toContain('$HOME/.bun/bin/bun');
+    const command = probeCommand(remoteCollectorPath({}));
+    expect(command).toContain('$HOME/.bun/bin/bun');
+    expect(command).toContain('$HOME/.local/share/mise/shims/bun');
+    expect(command).toContain('$HOME/.local/bin/bun');
+  });
+
+  test("probe preamble finds bun in mise shims or ~/.local/bin when missing from PATH", () => {
+    const base = mkdtempSync(join(tmpdir(), "infomarchy-fleet-probe-"));
+    try {
+      const collector = join(base, "collector.ts");
+      writeFileSync(collector, "// fake collector\n");
+      const cmd = probeCommand(collector);
+      // No bun anywhere -> FLEET_SESSIONS_UNSUPPORTED
+      const missing = Bun.spawnSync(["/bin/sh", "-c", cmd], {
+        env: { HOME: base, PATH: "/usr/bin:/bin" },
+        stdout: "pipe", stderr: "pipe",
+      });
+      // Only assert unsupported if /usr/bin/bun and /bin/bun do not exist on this host.
+      const systemBun = Bun.spawnSync(["/bin/sh", "-c", "PATH=/usr/bin:/bin command -v bun"], { stdout: "pipe" }).exitCode === 0;
+      if (!systemBun) expect(missing.stdout.toString().trim()).toBe("FLEET_SESSIONS_UNSUPPORTED");
+
+      // Test mise shim and ~/.local/bin fallback with an isolated empty PATH that still has coreutils via /bin:/usr/bin only when no system bun, or fake PATH dir with head only.
+      const fakePath = join(base, "path");
+      mkdirSync(fakePath);
+      const realHead = Bun.which("head");
+      if (realHead) {
+        writeFileSync(join(fakePath, "head"), `#!/bin/sh\nexec "${realHead}" "$@"\n`);
+        chmodSync(join(fakePath, "head"), 0o755);
+      }
+
+      const empty = Bun.spawnSync(["/bin/sh", "-c", cmd], {
+        env: { HOME: base, PATH: fakePath },
+        stdout: "pipe", stderr: "pipe",
+      });
+      expect(empty.stdout.toString().trim()).toBe("FLEET_SESSIONS_UNSUPPORTED");
+
+      for (const rel of [".local/share/mise/shims/bun", ".local/bin/bun"]) {
+        const home = mkdtempSync(join(tmpdir(), "infomarchy-fleet-home-"));
+        try {
+          const bunPath = join(home, rel);
+          mkdirSync(join(bunPath, ".."), { recursive: true });
+          writeFileSync(bunPath, '#!/bin/sh\nprintf \'{"v":1,"sessions":[]}\'\n');
+          chmodSync(bunPath, 0o755);
+          const hit = Bun.spawnSync(["/bin/sh", "-c", cmd], {
+            env: { HOME: home, PATH: fakePath },
+            stdout: "pipe", stderr: "pipe",
+          });
+          expect(hit.stdout.toString().trim()).toBe('{"v":1,"sessions":[]}');
+        } finally { rmSync(home, { recursive: true, force: true }); }
+      }
+    } finally { rmSync(base, { recursive: true, force: true }); }
   });
 
   test("reports unsupported rather than failing when bun or the collector is missing", () => {
@@ -257,6 +329,28 @@ describe("merging onto the ps rows", () => {
 
   test("no fleet rows means nothing to merge onto", () => {
     expect(mergeFleetSessions([], store)).toEqual([]);
+  });
+
+  test("counts blocked sessions in needsYou and never merges stale sessions onto offline hosts", () => {
+    const blockedAndWaiting = parseSessions(JSON.stringify({
+      v: 1,
+      sessions: [
+        { provider: "claude", pid: 1, project: "a", attention: "waiting", attentionReason: "answer" },
+        { provider: "codex", pid: 2, project: "b", attention: "blocked", attentionReason: "permission" },
+        { provider: "claude", pid: 3, project: "c", attention: "done", attentionReason: "finished" },
+      ],
+    })).sessions;
+    const okStore = { checkedAt: 1, results: [{ host: "ovh", status: "ok" as const, sessions: blockedAndWaiting, checkedAt: 1, latencyMs: 50 }] };
+
+    const onlineMerged = mergeFleetSessions([{ label: "OVH", host: "ovh", ok: true, checkedAt: 1, providers: [] }], okStore);
+    expect(onlineMerged[0].sessions).toHaveLength(3);
+    expect(onlineMerged[0].needsYou).toBe(2);
+
+    const offlineRows = [{ label: "OVH", host: "ovh", ok: false, checkedAt: 2, providers: [] }];
+    const offlineMerged = mergeFleetSessions(offlineRows, okStore);
+    expect(offlineMerged).toEqual(offlineRows);
+    expect(offlineMerged[0].sessions).toBeUndefined();
+    expect(offlineMerged[0].needsYou).toBeUndefined();
   });
 });
 

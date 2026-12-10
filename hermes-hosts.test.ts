@@ -146,9 +146,20 @@ describe("staleness and unreachable logic", () => {
   test("reachable with nothing readable (wrong shell, no Hermes) is unreadable, not unreachable", async () => {
     const store = await refreshHermesHosts({ checkedAt: 0, results: [] }, NOW * 1000, [{ label: "Beta Win", host: "beta" }],
       async () => "___HERMES_HOSTS_OK___\nnot-a-date\n");
+    expect(store.results[0].lastGoodAt).toBe(0);
     const [row] = hermesHostsSnapshot(store, NOW * 1000 + 2000, thresholds);
-    expect(row).toMatchObject({ status: "unreadable", connected: false, approvals: 0, working: false });
+    expect(row).toMatchObject({ status: "unreadable", connected: false, approvals: 0, working: false, lastSeenSec: null });
     expect(row.ageSec).toBe(2);
+
+    // A previously good host that turns unreadable preserves its earlier lastGoodAt instead of advancing it to now.
+    const good = await refreshHermesHosts({ checkedAt: 0, results: [] }, NOW * 1000, [{ label: "Beta Win", host: "beta" }],
+      async () => probe());
+    const later = NOW * 1000 + 180_000;
+    const degraded = await refreshHermesHosts(good, later, [{ label: "Beta Win", host: "beta" }],
+      async () => "___HERMES_HOSTS_OK___\nnot-a-date\n");
+    expect(degraded.results[0].status).toBe("unreadable");
+    expect(degraded.results[0].lastGoodAt).toBe(NOW * 1000);
+    expect(hermesHostsSnapshot(degraded, later, thresholds)[0].lastSeenSec).toBe(180);
   });
 
   test("the probe is one fixed, read-only command per host", async () => {
@@ -203,6 +214,45 @@ describe("configuration", () => {
     expect(hostile.results.map(r => r.host)).toEqual(["gamma"]);
     expect(hostile.results[0].status).toBe("unreachable");
     expect(hostile.results[0].facts).toBeNull();
+  });
+
+  test("store normalization validates host and label individually and treats invalid ages as null", () => {
+    const dirty = parseHermesHostsStoreText(JSON.stringify({
+      checkedAt: NOW * 1000,
+      results: [
+        // Comma or '=' inside a single stored host field must be rejected, not split by parseHostList.
+        { label: "Injected", host: "bad,alpha", status: "ok", checkedAt: NOW * 1000, lastGoodAt: NOW * 1000, facts: null },
+        { label: "Injected", host: "alias=alpha", status: "ok", checkedAt: NOW * 1000, lastGoodAt: NOW * 1000, facts: null },
+        // Comma or '=' inside a stored label must fall back to host, not split into another label.
+        {
+          label: "Good,Evil=beta",
+          host: "beta",
+          status: "ok",
+          checkedAt: NOW * 1000,
+          lastGoodAt: NOW * 1000,
+          facts: {
+            gateway: "running",
+            activeAgents: 1,
+            task: "work",
+            activity: "running",
+            taskAgeSec: -5,
+            heartbeatAgeSec: "not-a-number",
+            approvals: { count: 0, items: [] },
+          },
+        },
+      ],
+    }));
+    expect(dirty.results).toHaveLength(1);
+    expect(dirty.results[0].host).toBe("beta");
+    expect(dirty.results[0].label).toBe("beta");
+    expect(dirty.results[0].facts?.taskAgeSec).toBeNull();
+    expect(dirty.results[0].facts?.heartbeatAgeSec).toBeNull();
+
+    // Unknown/corrupt heartbeatAgeSec must read as critical (never fake 0s fresh).
+    const [row] = hermesHostsSnapshot(dirty, NOW * 1000, thresholds);
+    expect(row.ageSec).toBeNull();
+    expect(row.level).toBe("critical");
+    expect(row.connected).toBe(false);
   });
 });
 

@@ -33,16 +33,18 @@ export function giteaBaseUrl(raw: unknown): string {
 export function giteaConfig(text: string | null, env: Env = process.env): GiteaConfig {
   const unavailable = (state: GiteaConfig["state"], error = ""): GiteaConfig => ({ state, url: "", token: "", key: "", error });
   if (env.INFOMARCHY_SKIP_GITEA === "1") return unavailable("disabled");
-  let logins: any[] = [];
-  try {
-    if (text && text.length <= 256 * 1024) {
-      const data: any = Bun.YAML.parse(text);
-      if (Array.isArray(data?.logins)) logins = data.logins.filter((x: any) => x && typeof x === "object").slice(0, 100);
-    }
-  } catch { return unavailable("configuration", "cannot read tea config"); }
   const host = env.GITEA_HOST ? giteaBaseUrl(env.GITEA_HOST) : "";
   if (env.GITEA_HOST && !host) return unavailable("configuration", "invalid GITEA_HOST");
   if (env.GITEA_TOKEN && !host) return unavailable("configuration", "GITEA_TOKEN needs GITEA_HOST");
+  let logins: any[] = [];
+  if (env.INFOMARCHY_GITEA_LOGIN || !(host && env.GITEA_TOKEN)) {
+    try {
+      if (text && text.length <= 256 * 1024) {
+        const data: any = Bun.YAML.parse(text);
+        if (Array.isArray(data?.logins)) logins = data.logins.filter((x: any) => x && typeof x === "object").slice(0, 100);
+      }
+    } catch { return unavailable("configuration", "cannot read tea config"); }
+  }
   let selected: any;
   if (env.INFOMARCHY_GITEA_LOGIN) {
     const matches = logins.filter(x => x.name === env.INFOMARCHY_GITEA_LOGIN);
@@ -74,6 +76,11 @@ function loginName(value: unknown): string { return typeof value === "string" &&
 function eventId(value: unknown): string {
   if (typeof value === "number" && !Number.isSafeInteger(value)) return "";
   return /^[0-9]{1,24}$/.test(String(value)) ? String(value) : "";
+}
+function compareIds(a: string, b: string): number {
+  const left = a.replace(/^0+(?=\d)/, ""), right = b.replace(/^0+(?=\d)/, "");
+  if (left.length !== right.length) return left.length - right.length;
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 function repoName(value: unknown): string {
   return typeof value === "string" && value.length <= 240 && /^[^\s/\x00-\x1f]+\/[^\s/\x00-\x1f]+$/.test(value) ? value : "";
@@ -179,10 +186,13 @@ export async function refreshGiteaActivity(store: GiteaStore, config: GiteaConfi
       for (const row of rows) {
         const id = eventId(row?.id), ts = Date.parse(row?.created);
         if (!id || !Number.isFinite(ts)) throw new Error("invalid response");
+        if ((walk.stop && compareIds(id, walk.stop) <= 0) || ts < walk.from) ended = true;
+        // Do not advance walk.head past unstored future-skewed events so a
+        // subsequent refresh collects them once local time catches up.
+        if (ts > now) continue;
         if (!walk.head) walk.head = id;
-        if (id === walk.stop || ts < walk.from) ended = true;
         const kind = giteaEventKind(row.op_type), repo = repoName(row.repo?.full_name);
-        if (ts >= floor && ts <= now && kind && repo && loginName(row.act_user?.login).toLowerCase() === store.login.toLowerCase()) store.events[id] = [ts, kind, repo];
+        if (ts >= floor && kind && repo && loginName(row.act_user?.login).toLowerCase() === store.login.toLowerCase()) store.events[id] = [ts, kind, repo];
       }
       store.fetchedAt = now;
       if (ended) {

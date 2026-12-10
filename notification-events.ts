@@ -18,13 +18,21 @@ export type TrackedSession = {
   attention: string;
   attentionReason: string;
   misses: number;
-  // Increments each time attention goes from clear to set, so the same
-  // request made twice hours apart notifies twice instead of once.
+  // Increments each time attention transitions to a new non-empty state, so
+  // repeated prompts (waiting -> clear/done -> waiting) notify again instead of
+  // being deduplicated against an earlier episode.
   episode: number;
 };
 
 function clean(value: unknown, limit = 120): string {
   return String(value || "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, limit);
+}
+
+function processIdentity(session: { provider?: unknown; pid?: unknown; startedAt?: unknown }): string {
+  const provider = clean(session?.provider, 32).toLowerCase();
+  const pid = Math.max(0, Number(session?.pid) || 0);
+  const startedAt = Math.max(0, Number(session?.startedAt) || 0);
+  return provider && pid > 0 && startedAt > 0 ? `${provider}:${pid}:${startedAt}` : "";
 }
 
 export function sessionEventId(session: any): string {
@@ -58,7 +66,7 @@ function attentionEvent(session: TrackedSession): NotificationEvent | null {
     : session.attention === "waiting" ? "Agent needs your answer"
     : "Agent ready for review";
   const reason = session.attentionReason || "session needs attention";
-  const attentionKey = `${session.provider}:${session.pid}:${session.attention}:${reason}`;
+  const attentionKey = `${session.provider}:${session.pid}:${session.attention}:${session.attentionReason}`;
   return {
     key: `attention:${session.id}:${session.attention}:${reason}:${session.episode}`,
     provider: session.provider,
@@ -73,14 +81,21 @@ export function deriveNotificationEvents(previous: unknown, currentSessions: any
   const prior = Array.isArray(previous) ? previous.slice(0, 256).filter(item => item && typeof item === "object") as TrackedSession[] : [];
   const current = (Array.isArray(currentSessions) ? currentSessions : []).slice(0, 256).map(tracked);
   const currentIds = new Set(current.map(item => item.id));
+  const currentProcessIds = new Set(current.map(processIdentity).filter(Boolean));
   const priorById = new Map(prior.map(item => [String(item.id || ""), item]));
+  const priorByProcess = new Map<string, TrackedSession>();
+  for (const old of prior) {
+    const procId = processIdentity(old);
+    if (procId && old.id === procId) priorByProcess.set(procId, old);
+  }
   const events: NotificationEvent[] = [];
 
   for (const session of current) {
-    const before = priorById.get(session.id);
+    const procId = processIdentity(session);
+    const before = priorById.get(session.id) ?? (procId ? priorByProcess.get(procId) : undefined);
     const previousEpisode = Math.max(0, Number(before?.episode) || 0);
-    const previousAttention = clean(before?.attention, 24);
-    session.episode = session.attention && !previousAttention ? previousEpisode + 1 : previousEpisode;
+    const previousAttention = clean(before?.attention, 24).toLowerCase();
+    session.episode = session.attention && session.attention !== previousAttention ? previousEpisode + 1 : previousEpisode;
     const event = attentionEvent(session);
     if (event) events.push(event);
   }
@@ -88,7 +103,8 @@ export function deriveNotificationEvents(previous: unknown, currentSessions: any
   // Require two consecutive missed polls before declaring a session ended.
   // This avoids a transient /proc or compositor read creating a toast storm.
   for (const old of prior) {
-    if (!old.id || currentIds.has(old.id)) continue;
+    const oldProcId = processIdentity(old);
+    if (!old.id || currentIds.has(old.id) || (oldProcId && old.id === oldProcId && currentProcessIds.has(oldProcId))) continue;
     const misses = Math.max(0, Number(old.misses) || 0) + 1;
     if (misses < 2) current.push({ ...old, misses });
     else events.push({

@@ -57,18 +57,22 @@ export function parseCommand(input: string): string[] {
 }
 export function validateApps(value: unknown, p = paths()): App[] {
   if (!Array.isArray(value) || value.length > 256) throw new AppError("Registry must be a list of at most 256 apps");
+  if (CONTROL.test(p.logs)) throw new AppError("Control characters are not allowed in log path");
   const ids = new Set(), ports = new Set(), units = new Set(), folders = new Set();
   return value.map(row => {
     if (!row || typeof row !== "object" || typeof row.id !== "string" || typeof row.unit !== "string" || !ID.test(row.id) || !UNIT.test(row.unit)) throw new AppError("Invalid app ID or unit");
     for (const key of ["name", "path"]) if (typeof row[key] !== "string" || !row[key].trim() || row[key].length > 4096 || CONTROL.test(row[key])) throw new AppError(`Invalid app ${key}`);
     if (!Number.isInteger(row.port) || row.port < 1024 || row.port > 65535) throw new AppError("Port must be an integer between 1024 and 65535");
     const folder = appPath(row.path, p.home), healthPath = row.healthPath ?? "/";
+    if (/[\\\s]$/.test(row.path) || /[\\\s]$/.test(folder)) throw new AppError("Invalid app path: trailing backslash or whitespace is not allowed");
     if (typeof healthPath !== "string" || !healthPath.startsWith("/") || healthPath.length > 2048 || CONTROL.test(healthPath)) throw new AppError("Health path must begin with /");
     if (!Array.isArray(row.command) || !row.command.length || row.command.length > 128 || row.command.some((v: unknown) => typeof v !== "string" || v.length > 16384 || CONTROL.test(v)) || !row.command[0]) throw new AppError("Command must be an executable argument array");
     if (ids.has(row.id) || ports.has(row.port) || units.has(row.unit) || folders.has(folder)) throw new AppError("Duplicate app ID, port, unit or folder");
     ids.add(row.id); ports.add(row.port); units.add(row.unit); folders.add(folder);
+    const logPath = join(p.logs, `${row.id}.log`);
+    if (CONTROL.test(logPath)) throw new AppError("Control characters are not allowed in log path");
     return { id: row.id, name: row.name, path: folder, port: row.port, unit: row.unit, command: [...row.command], healthPath,
-      ...(typeof row.category === "string" ? { category: row.category } : {}), url: `http://localhost:${row.port}`, logPath: join(p.logs, `${row.id}.log`) };
+      ...(typeof row.category === "string" ? { category: row.category } : {}), url: `http://localhost:${row.port}`, logPath };
   });
 }
 export function readSmallFile(file: string, limit = 1024 * 1024): string {
@@ -98,8 +102,15 @@ export function saveRegistry(rows: App[], p = paths()): void {
 }
 export type CommandResult = { code: number; stdout: string; stderr: string };
 export function run(args: string[], options: { check?: boolean; cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {}): CommandResult {
-  const child = Bun.spawnSync(args, { stdin: "ignore", stdout: "pipe", stderr: "pipe", cwd: options.cwd,
-    env: options.env || process.env, timeout: options.timeout ?? 8000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 });
+  let child: ReturnType<typeof Bun.spawnSync>;
+  try {
+    child = Bun.spawnSync(args, { stdin: "ignore", stdout: "pipe", stderr: "pipe", cwd: options.cwd,
+      env: options.env || process.env, timeout: options.timeout ?? 8000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 });
+  } catch (e) {
+    const detail = message(e) || `${args[0]} failed to spawn`;
+    if (options.check === false) return { code: 127, stdout: "", stderr: detail };
+    throw new AppError(detail);
+  }
   if (child.signalCode) throw new AppError(`${args[0]} timed out or was interrupted`);
   const result = { code: child.exitCode, stdout: child.stdout.toString(), stderr: child.stderr.toString() };
   if (options.check !== false && result.code) throw new AppError(result.stderr.trim() || result.stdout.trim() || `${args[0]} failed`);
@@ -133,12 +144,18 @@ export function owns(pid: number | null, group?: string): boolean {
   catch { return false; }
 }
 export async function healthy(app: App): Promise<boolean> {
-  try {
-    // Do not follow a login redirect or download a response body to prove readiness.
-    const response = await fetch(`http://127.0.0.1:${app.port}${app.healthPath}`, { redirect: "manual", signal: AbortSignal.timeout(2000) });
-    await response.body?.cancel();
+  // Do not follow a login redirect or download a response body to prove readiness.
+  for (const host of ["127.0.0.1", "[::1]"]) {
+    let response: Response;
+    try {
+      response = await fetch(`http://${host}:${app.port}${app.healthPath}`, { redirect: "manual", signal: AbortSignal.timeout(2000) });
+    } catch {
+      continue;
+    }
+    try { await response.body?.cancel(); } catch {}
     return response.status >= 200 && response.status < 500;
-  } catch { return false; }
+  }
+  return false;
 }
 export const conflictMessage = (app: { port: number; conflicts: Listener[] }) =>
   `Port ${app.port} is occupied by ${app.conflicts.map(p => `${p.name} (PID ${p.pid || "?"}, ${p.path || "unknown directory"})`).join(", ")}. Inspect that process; Infomarchy Apps will not stop it or change ports.`;
@@ -204,8 +221,22 @@ export class AppServices {
     return withLock("@registry", this.p, async () => {
       const rows = registry(this.p), command = typeof payload?.command === "string" ? parseCommand(payload.command) : payload?.command;
       const app = validateApps([...rows, { ...payload, unit: `infomarchy-app-${payload?.id}.service`, command }], this.p).at(-1)!;
-      this.install([app]); // Publish only after unit validation/install succeeds. Nothing starts.
-      saveRegistry([...rows, app], this.p);
+      const file = join(this.p.units, app.unit);
+      let existed = false;
+      try { lstatSync(file); existed = true; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+      try {
+        this.install([app]); // Publish only after unit validation/install succeeds. Nothing starts.
+        saveRegistry([...rows, app], this.p);
+      } catch (error) {
+        if (!existed) {
+          let removed = false;
+          try { unlinkSync(file); removed = true; } catch {}
+          if (removed) {
+            try { this.io.run(["systemctl", "--user", "daemon-reload"], { check: false }); } catch {}
+          }
+        }
+        throw error;
+      }
       return app;
     });
   }
@@ -236,10 +267,12 @@ export class AppServices {
         this.install([updated]);
         saveRegistry(updatedRows, this.p);
       } catch (error) {
-        if (readSmallFile(file) !== original) {
-          atomicWrite(file, original);
-          this.io.run(["systemctl", "--user", "daemon-reload"]);
-        }
+        try {
+          if (readSmallFile(file) !== original) {
+            atomicWrite(file, original);
+            this.io.run(["systemctl", "--user", "daemon-reload"], { check: false });
+          }
+        } catch {}
         throw error;
       }
       return updated;
@@ -293,6 +326,12 @@ export function unitQuote(value: string, command = false): string {
   return '"' + value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", command ? "$$" : "$") + '"';
 }
 export function unitText(app: App, p = paths()): string {
+  if (CONTROL.test(app.name) || CONTROL.test(app.path) || CONTROL.test(app.logPath) || CONTROL.test(p.logs)) {
+    throw new AppError("Control characters are not allowed in unit values");
+  }
+  if (/[\\\s]$/.test(app.path) || /[\\\s]$/.test(app.logPath)) {
+    throw new AppError("Unit paths cannot end with a backslash or whitespace");
+  }
   return `${MARKER}[Unit]\nDescription=${app.name.replaceAll("%", "%%")} (Infomarchy Apps)\nStartLimitIntervalSec=30\nStartLimitBurst=3\n\n[Service]\nType=exec\nWorkingDirectory=${app.path.replaceAll("%", "%%")}\nExecStart=${unitQuote(process.execPath, true)} ${unitQuote(SCRIPT, true)} _run ${app.id}\nEnvironment=NODE_ENV=development PORT=${app.port}\nEnvironment=${unitQuote("INFOMARCHY_APPS_REGISTRY=" + p.registry)}\nEnvironment=${unitQuote("PATH=" + p.bin + ":/usr/local/bin:/usr/bin")}\nRestart=on-failure\nRestartSec=3\nRestartPreventExitStatus=78\nKillMode=control-group\nTimeoutStopSec=20\nStandardOutput=append:${app.logPath.replaceAll("%", "%%")}\nStandardError=append:${app.logPath.replaceAll("%", "%%")}\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`;
 }
 export function logs(app: App, lines = 100): string {

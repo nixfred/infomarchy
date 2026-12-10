@@ -233,11 +233,8 @@ export function githubKindLabel(kind: string): string {
 }
 
 export type GithubEventItem = { id: string; ts: number; kind: GithubKind | ""; repo: string };
-// Output of: gh api /users/<login>/events --jq '[.[] | {id, type, ts: .created_at, repo: .repo.name}]'
-// Rows of every type come back (kind "" for pushes and unknown types) so the
-// caller can track the newest id seen; only rows with a kind are stored.
-// Returns null when the text is not an event page at all.
-export function parseGithubEvents(text: string): GithubEventItem[] | null {
+type GithubEventPage = { rows: GithubEventItem[]; rawCount: number };
+function parseGithubEventsPage(text: string): GithubEventPage | null {
   let rows: unknown;
   try { rows = JSON.parse(text); } catch { return null; }
   if (!Array.isArray(rows)) return null;
@@ -249,12 +246,19 @@ export function parseGithubEvents(text: string): GithubEventItem[] | null {
     if (!id || !ts || !repo) continue;
     result.push({ id, ts, kind: githubEventKind(entry.type), repo });
   }
-  return result;
+  return { rows: result, rawCount: rows.length };
+}
+// Output of: gh api /users/<login>/events --jq '[.[] | {id, type, ts: .created_at, repo: .repo.name}]'
+// Rows of every type come back (kind "" for pushes and unknown types) so the
+// caller can track the newest id seen; only rows with a kind are stored.
+// Returns null when the text is not an event page at all.
+export function parseGithubEvents(text: string): GithubEventItem[] | null {
+  return parseGithubEventsPage(text)?.rows ?? null;
 }
 
 export type GithubCommitPage = { total: number; incomplete: boolean; items: Array<{ sha: string; ts: number; repo: string }> };
-// Output of: gh api search/commits ... --jq '{total: .total_count, incomplete: .incomplete_results, items: [...]}'
-export function parseGithubCommits(text: string): GithubCommitPage | null {
+type GithubCommitPageWithRaw = GithubCommitPage & { rawCount: number };
+function parseGithubCommitsPage(text: string): GithubCommitPageWithRaw | null {
   let payload: unknown;
   try { payload = JSON.parse(text); } catch { return null; }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
@@ -270,7 +274,12 @@ export function parseGithubCommits(text: string): GithubCommitPage | null {
     if (!/^[0-9a-f]{7,64}$/.test(sha) || !ts || !repo) continue;
     items.push({ sha, ts, repo });
   }
-  return { total: Math.floor(total), incomplete: source.incomplete === true, items };
+  return { total: Math.floor(total), incomplete: source.incomplete === true, items, rawCount: source.items.length };
+}
+// Output of: gh api search/commits ... --jq '{total: .total_count, incomplete: .incomplete_results, items: [...]}'
+export function parseGithubCommits(text: string): GithubCommitPage | null {
+  const page = parseGithubCommitsPage(text);
+  return page ? { total: page.total, incomplete: page.incomplete, items: page.items } : null;
 }
 
 export function githubWindowStart(now: number): number { return now - GITHUB_WINDOW_MS; }
@@ -322,10 +331,20 @@ export function githubCells(store: GithubStore, dayStarts: number[], cellIndex: 
   return cells;
 }
 
-export function githubCounts(store: GithubStore, todayStart: number, weekStart: number): Record<string, { today: number; week: number }> {
+function nextLocalMidnight(dayStart: number): number {
+  const day = new Date(dayStart);
+  return new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime();
+}
+
+export function githubCounts(
+  store: GithubStore,
+  todayStart: number,
+  weekStart: number,
+  dayEnd: number = nextLocalMidnight(todayStart),
+): Record<string, { today: number; week: number }> {
   const counts: Record<string, { today: number; week: number }> = {};
   const bump = (ts: number, kind: string) => {
-    if (ts < weekStart) return;
+    if (!(ts >= weekStart && ts < dayEnd)) return;
     const entry = counts[kind] || (counts[kind] = { today: 0, week: 0 });
     entry.week++;
     if (ts >= todayStart) entry.today++;
@@ -351,30 +370,32 @@ type CommitFetch = {
 };
 async function fetchCommitRange(run: GithubRunner, login: string, from: number, to: number, firstPage: number, pages: number): Promise<CommitFetch | null> {
   if (to <= from) return { items: [], total: 0, received: 0, pagesRead: 0, ended: true, reliable: true };
+  const batchPages = Math.min(pages, GITHUB_SEARCH_MAX_PAGES - firstPage + 1);
+  if (batchPages <= 0) return { items: [], total: 0, received: 0, pagesRead: 0, ended: false, reliable: true };
   const query = githubSearchQuery(login, from, to);
-  const outputs = await Promise.all(Array.from({ length: pages }, (_, index) => run([
+  const outputs = await Promise.all(Array.from({ length: batchPages }, (_, index) => run([
     "gh", "api", "-X", "GET", "search/commits",
     "-f", `q=${query}`, "-F", `per_page=${GITHUB_PAGE_SIZE}`, "-F", `page=${firstPage + index}`,
     "-F", "sort=author-date", "-F", "order=desc",
     "--jq", "{total: .total_count, incomplete: .incomplete_results, items: [.items[] | {sha, ts: .commit.author.date, repo: .repository.full_name}]}",
   ], GITHUB_COMMAND_TIMEOUT_MS)));
-  const first = parseGithubCommits(outputs[0]);
+  const first = parseGithubCommitsPage(outputs[0]);
   if (!first) return null;
   // A page GitHub flags as incomplete (search timed out) still yields rows
   // worth keeping, but it is not consumed: the walk asks for it again.
   const result: CommitFetch = { items: first.items.slice(), total: first.total, received: 0, pagesRead: 0, ended: false, reliable: !first.incomplete };
   if (first.incomplete) return result;
-  result.received = first.items.length; result.pagesRead = 1; result.ended = first.items.length < GITHUB_PAGE_SIZE;
+  result.received = first.rawCount; result.pagesRead = 1; result.ended = first.rawCount < GITHUB_PAGE_SIZE;
   for (let index = 1; index < outputs.length && !result.ended; index++) {
     // A later page is only meaningful when the previous one was full; a page
     // that failed to arrive must not be mistaken for the end of the results.
-    const page = parseGithubCommits(outputs[index]);
+    const page = parseGithubCommitsPage(outputs[index]);
     if (!page) { result.reliable = false; break; }
     result.items.push(...page.items);
     if (page.incomplete) { result.reliable = false; break; }
-    result.received += page.items.length;
+    result.received += page.rawCount;
     result.pagesRead++;
-    result.ended = page.items.length < GITHUB_PAGE_SIZE;
+    result.ended = page.rawCount < GITHUB_PAGE_SIZE;
   }
   return result;
 }
@@ -391,15 +412,15 @@ async function fetchEvents(run: GithubRunner, login: string, newestKnownId: stri
       "-F", `per_page=${GITHUB_PAGE_SIZE}`, "-F", `page=${page}`,
       "--jq", "[.[] | {id, type, ts: .created_at, repo: .repo.name}]",
     ], GITHUB_COMMAND_TIMEOUT_MS);
-    const rows = parseGithubEvents(output);
-    if (rows === null) { result.failed = true; break; }
+    const parsed = parseGithubEventsPage(output);
+    if (parsed === null) { result.failed = true; break; }
     let reachedKnown = false;
-    for (const row of rows) {
+    for (const row of parsed.rows) {
       if (newestKnownId && compareEventIds(row.id, newestKnownId) <= 0) { reachedKnown = true; continue; }
       result.rows.push(row);
       if (!result.newestId || compareEventIds(row.id, result.newestId) > 0) result.newestId = row.id;
     }
-    if (reachedKnown || rows.length < GITHUB_PAGE_SIZE) break;
+    if (reachedKnown || parsed.rawCount < GITHUB_PAGE_SIZE) break;
   }
   return result;
 }

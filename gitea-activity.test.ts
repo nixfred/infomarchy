@@ -54,6 +54,12 @@ describe("Gitea configuration", () => {
     expect(explicit.state).toBe("ready");
     expect(explicit.key).not.toBe(config().key);
     expect(giteaConfig(tea.replace("test-token", "rotated-token"), {}).key).not.toBe(config().key);
+    // Explicit GITEA_HOST + GITEA_TOKEN (without INFOMARCHY_GITEA_LOGIN) ignores malformed tea/config.yml.
+    const bypassBrokenTea = giteaConfig("[broken: yaml", { GITEA_HOST: "https://forge.example", GITEA_TOKEN: "new-token" });
+    expect(bypassBrokenTea.state).toBe("ready");
+    expect(bypassBrokenTea.url).toBe("https://forge.example");
+    expect(bypassBrokenTea.token).toBe("new-token");
+    expect(giteaConfig("[broken: yaml", { GITEA_HOST: "https://forge.example", GITEA_TOKEN: "new-token", INFOMARCHY_GITEA_LOGIN: "work" }).state).toBe("configuration");
   });
 });
 
@@ -169,5 +175,48 @@ describe("Gitea activity", () => {
     expect(Object.keys(store.events)).toHaveLength(6000);
     expect(store.events[1]).toBeUndefined();
     expect(giteaSnapshot(store, cfg, now, localDayStarts(now, 7), cellIndex).coverage).toBe("partial");
+  });
+  test("events stamped a few seconds ahead of now are not lost when store.head advances", async () => {
+    const cfg = config(), store = emptyGiteaStore(cfg.key);
+    await refreshGiteaActivity(store, cfg, now, mock({
+      1: [activity(10, "commit_repo", now + 3000), activity(9, "commit_repo", now - 1000)],
+    }));
+    expect(store.events["10"]).toBeUndefined();
+    expect(store.events["9"]).toBeDefined();
+    expect(store.head).toBe("9");
+    expect(store.walk).toBeNull();
+
+    // Next refresh once local time catches up: even if new activity pushes event 10 onto page 2,
+    // stop="9" keeps paging until event 10 is collected.
+    const later = now + 5 * 60_000;
+    await refreshGiteaActivity(store, cfg, later, mock({
+      1: [activity(11, "create_pull_request", later - 1000)],
+      2: [activity(10, "commit_repo", now + 3000), activity(9, "commit_repo", now - 1000)],
+    }));
+    expect(store.events["10"]).toEqual([now + 3000, "push", "demo/project"]);
+    expect(store.events["11"]).toBeDefined();
+    expect(store.head).toBe("11");
+    expect(store.walk).toBeNull();
+  });
+  test("deleted head events stop immediately on page 1 using numeric decimal comparison past 2^53", async () => {
+    const cfg = config(), store = emptyGiteaStore(cfg.key);
+    store.login = "demo"; store.loginCheckedAt = now;
+    store.coveredFrom = now - 7 * 86400_000; store.reconciledAt = now;
+    // Head ID 100000000000000000000 (> 2^53) was deleted from the feed; next lower ID is 99999999999999999999.
+    store.head = "100000000000000000000";
+    const bigActivity = (id: string, ts = now - 60_000) => ({
+      id, op_type: "commit_repo", created: new Date(ts).toISOString(),
+      act_user: { login: "demo" }, repo: { full_name: "demo/project" },
+    });
+    const requests: string[] = [];
+    await refreshGiteaActivity(store, cfg, now, mock({
+      1: [bigActivity("100000000000000000001", now - 1000), bigActivity("99999999999999999999", now - 120_000)],
+      2: [bigActivity("99999999999999999998", now - 240_000)],
+    }, requests));
+    expect(requests).toHaveLength(1); // Stopped on page 1 without fetching page 2
+    expect(store.walk).toBeNull();
+    expect(store.head).toBe("100000000000000000001");
+    expect(store.events["100000000000000000001"]).toBeDefined();
+    expect(store.events["99999999999999999998"]).toBeUndefined();
   });
 });

@@ -94,6 +94,56 @@ describe("container inventory parsing", () => {
     }));
     expect(parseContainerList(lines.join("\n"))).toHaveLength(32);
   });
+
+  test("keeps running containers above display truncation and lets controlContainer match beyond 32 rows", async () => {
+    const lines = Array.from({ length: 40 }, (_, i) => JSON.stringify({
+      ID: i.toString(16).padStart(12, "0"),
+      Names: `exited-${String(i).padStart(2, "0")}`,
+      Image: "alpine",
+      State: "exited",
+    }));
+    lines.push(
+      JSON.stringify({ ID: "f00000000001", Names: "live-alpha", Image: "nginx", State: "running" }),
+      JSON.stringify({ ID: "f00000000002", Names: "live-beta", Image: "nginx", State: "running" }),
+    );
+    const payload = lines.join("\n");
+    const visible = parseContainerList(payload);
+    expect(visible).toHaveLength(32);
+    expect(visible.slice(0, 2).map(item => item.name)).toEqual(["live-alpha", "live-beta"]);
+    expect(visible[0].running).toBe(true);
+    expect(visible[1].running).toBe(true);
+
+    // Exited container #39 is truncated from the display list, yet controlContainer still finds it in live inventory.
+    expect(visible.some(item => item.name === "exited-39")).toBe(false);
+    const calls: string[][] = [];
+    const run = async (argv: string[]) => {
+      calls.push(argv);
+      return argv.includes("ps") ? { code: 0, stdout: payload } : { code: 0, stdout: "exited-39\n" };
+    };
+    const result = await controlContainer({ action: "start", name: "exited-39" }, "docker", run);
+    expect(result).toMatchObject({ ok: true, action: "start", name: "exited-39" });
+    expect(calls).toHaveLength(2);
+  });
+
+  test("ignores suffix-spoofed compose labels", () => {
+    const spoofedOnly = parseContainerRecord({
+      ID: "111111111111",
+      Names: "app-1",
+      Image: "nginx",
+      State: "running",
+      Labels: "custom.com.docker.compose.project=spoof,foo.com.docker.compose.service=fake",
+    });
+    expect(spoofedOnly).toMatchObject({ project: "", service: "", label: "app-1" });
+
+    const spoofedThenReal = parseContainerRecord({
+      ID: "222222222222",
+      Names: "app-2",
+      Image: "nginx",
+      State: "running",
+      Labels: "custom.com.docker.compose.project=spoof,com.docker.compose.project=real,custom.com.docker.compose.service=fake,com.docker.compose.service=web",
+    });
+    expect(spoofedThenReal).toMatchObject({ project: "real", service: "web", label: "web" });
+  });
 });
 
 describe("container start/stop", () => {
@@ -160,4 +210,18 @@ describe("container start/stop", () => {
     const out = JSON.parse(await new Response(proc.stdout).text());
     expect(out.ok).toBe(false);
   });
+
+  test("the helper process times out and exits 1 when stdin stays open without a newline", async () => {
+    const proc = Bun.spawn(["bun", new URL("./container-control.ts", import.meta.url).pathname], {
+      stdin: "pipe", stdout: "pipe", stderr: "ignore",
+    });
+    proc.stdin.write('{"action":"stop"');
+    await proc.stdin.flush();
+    const exit = await Promise.race([proc.exited, Bun.sleep(8000).then(() => "timeout" as const)]);
+    proc.kill();
+    expect(exit).toBe(1);
+    const out = JSON.parse(await new Response(proc.stdout).text());
+    expect(out.ok).toBe(false);
+    expect(out.message).toMatch(/timed out/i);
+  }, 10000);
 });

@@ -34,8 +34,14 @@ describe("development app registry", () => {
     for (const key of ["id", "port", "unit", "path"] as const) expect(() => validateApps([app, { ...second, [key]: app[key] }], p)).toThrow("Duplicate");
   });
   test("refuses malformed registry fields and unit directive injection", () => {
-    const { app, p } = fixture();
-    for (const row of [{ ...app, id: undefined }, { ...app, port: 4400.1 }, { ...app, port: 80 }, { ...app, path: "relative" }, { ...app, command: [] }, { ...app, name: "bad\nExecStart=x" }, { ...app, path: "/tmp/a\nRestart=no" }]) expect(() => validateApps([row], p)).toThrow();
+    const { app, p, dir } = fixture();
+    for (const row of [{ ...app, id: undefined }, { ...app, port: 4400.1 }, { ...app, port: 80 }, { ...app, path: "relative" }, { ...app, command: [] }, { ...app, name: "bad\nExecStart=x" }, { ...app, path: "/tmp/a\nRestart=no" }, { ...app, path: "/tmp/trailing\\" }, { ...app, path: "/tmp/trailing " }]) expect(() => validateApps([row], p)).toThrow();
+    const badState = paths({ HOME: dir, XDG_STATE_HOME: join(dir, "state\nExecStart=/bin/evil"), XDG_RUNTIME_DIR: join(dir, "run") });
+    expect(() => validateApps([app], badState)).toThrow(/control/i);
+    expect(() => unitText({ ...app, logPath: "/tmp/app.log\nExecStart=/bin/evil" }, p)).toThrow(/control/i);
+    expect(() => unitText(app, badState)).toThrow(/control/i);
+    expect(() => unitText({ ...app, path: "/tmp/trailing\\" }, p)).toThrow(/backslash|whitespace/i);
+    expect(() => unitText({ ...app, path: "/tmp/trailing " }, p)).toThrow(/backslash|whitespace/i);
   });
   test("registration does not start services or alter the app repo", async () => {
     const { manager, p, app, calls } = fixture();
@@ -82,12 +88,31 @@ describe("development app registry", () => {
     await manager.register(app);
     io.unitInfo = () => ({ LoadState: "loaded", ActiveState: "inactive", WorkingDirectory: app.path });
     const beforeRegistry = readFileSync(p.registry, "utf8"), beforeUnit = readFileSync(join(p.units, app.unit), "utf8");
+    const reloadChecks: Array<boolean | undefined> = [];
     let reloads = 0;
-    io.run = () => { if (++reloads === 1) throw new AppError("reload failed"); return { code: 0, stdout: "", stderr: "" }; };
+    io.run = (_args, options) => {
+      reloadChecks.push(options?.check);
+      if (++reloads === 1) throw new AppError("reload failed");
+      throw new AppError("rollback reload also failed");
+    };
     await expect(manager.update("app", { name: "Changed" })).rejects.toThrow("reload failed");
     expect(reloads).toBe(2);
+    expect(reloadChecks).toEqual([undefined, false]);
     expect(readFileSync(p.registry, "utf8")).toBe(beforeRegistry);
     expect(readFileSync(join(p.units, app.unit), "utf8")).toBe(beforeUnit);
+  });
+  test("a failed daemon-reload on register removes the newly created unit file", async () => {
+    const { manager, p, app, io } = fixture();
+    const reloadChecks: Array<boolean | undefined> = [];
+    io.run = (_args, options) => {
+      reloadChecks.push(options?.check);
+      if (reloadChecks.length === 1) throw new AppError("daemon-reload failed");
+      throw new AppError("rollback daemon-reload failed");
+    };
+    await expect(manager.register(app)).rejects.toThrow("daemon-reload failed");
+    expect(reloadChecks).toEqual([undefined, false]);
+    expect(existsSync(join(p.units, app.unit))).toBe(false);
+    expect(registry(p)).toEqual([]);
   });
   test("failed installation cannot publish a registration or overwrite an unmanaged unit", async () => {
     const { manager, p, app, calls } = fixture(); mkdirSync(p.units, { recursive: true });
@@ -135,6 +160,37 @@ describe("ownership and readiness", () => {
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { requests++; return new Response("", { status: code, headers: { location: "http://127.0.0.1:1/never-follow" } }); } });
     try { expect(await healthy({ ...app, port: server.port! })).toBe(true); expect(requests).toBe(1); code = 500; expect(await healthy({ ...app, port: server.port! })).toBe(false); }
     finally { await server.stop(true); }
+  });
+  test("readiness falls back to IPv6 loopback on IPv4 connection failure without masking IPv4 5xx", async () => {
+    const { app } = fixture();
+    let v6Code = 200, v6Requests = 0;
+    const v6Server = Bun.serve({ hostname: "::1", port: 0, fetch: () => { v6Requests++; return new Response("", { status: v6Code, headers: { location: "http://[::1]:1/never-follow" } }); } });
+    try {
+      expect(await healthy({ ...app, port: v6Server.port! })).toBe(true);
+      expect(v6Requests).toBe(1);
+      v6Code = 302;
+      expect(await healthy({ ...app, port: v6Server.port! })).toBe(true);
+      expect(v6Requests).toBe(2);
+      v6Code = 500;
+      expect(await healthy({ ...app, port: v6Server.port! })).toBe(false);
+      expect(v6Requests).toBe(3);
+
+      // If IPv4 answers with 500 on the same port, do NOT fall back to IPv6 even if IPv6 would return 200.
+      v6Code = 200;
+      const v4Server = Bun.serve({ hostname: "127.0.0.1", port: v6Server.port!, fetch: () => new Response("", { status: 500 }) });
+      try {
+        expect(await healthy({ ...app, port: v6Server.port! })).toBe(false);
+        expect(v6Requests).toBe(3);
+      } finally { await v4Server.stop(true); }
+    } finally { await v6Server.stop(true); }
+  });
+  test("run handles missing binaries cleanly for check: false and throws AppError otherwise", () => {
+    const missing = "infomarchy-definitely-missing-binary-xyz";
+    const unchecked = run([missing], { check: false });
+    expect(unchecked.code).toBe(127);
+    expect(unchecked.stdout).toBe("");
+    expect(unchecked.stderr.length).toBeGreaterThan(0);
+    expect(() => run([missing])).toThrow(AppError);
   });
   test("missing or mismatched units are never started or stopped", async () => {
     const { manager, io, app, p, calls } = fixture(); saveRegistry([app], p);

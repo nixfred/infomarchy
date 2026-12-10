@@ -42,14 +42,14 @@ const FLEET_PROBE_CMD = `ps -eo pid=,args= 2>/dev/null | head -c ${MAX_PROBE_BYT
 const HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,252})$/;
 const LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9 _-]{0,31})$/;
 
-function validHost(value: string): string {
+export function validHost(value: string): string {
   const host = value.trim();
   if (!host || host.length > 253) return "";
   if (isIP(host)) return host;
   return HOST_RE.test(host) ? host : "";
 }
 
-function validLabel(value: string, fallback: string): string {
+export function validLabel(value: string, fallback: string): string {
   const label = value.trim();
   return LABEL_RE.test(label) ? label : fallback;
 }

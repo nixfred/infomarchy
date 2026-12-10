@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { isIP } from "node:net";
 
 export type OllamaAction = "load" | "unload";
 export type OllamaControlRequest = { action: OllamaAction; model: string };
@@ -10,13 +11,29 @@ export type OllamaControlResult = {
 };
 
 const MAX_INPUT_BYTES = 4096;
+const INPUT_TIMEOUT_MS = 5000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
 
 export function normalizeOllamaHost(raw: unknown): string | null {
-  const value = String(raw || "http://127.0.0.1:11434").trim();
+  const trimmed = String(raw ?? "").trim();
+  const value = trimmed || "http://127.0.0.1:11434";
+  const hasScheme = /^https?:\/\//i.test(value);
+  if (!hasScheme && /^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return null;
+  let candidate = value;
+  if (!hasScheme) {
+    if (isIP(candidate) === 6) {
+      candidate = `[${candidate}]:11434`;
+    } else if (/^:\d+$/.test(candidate)) {
+      candidate = `127.0.0.1${candidate}`;
+    } else if (/^(\[[^\]]+\])\/?$/.test(candidate)) {
+      candidate = `${candidate.replace(/\/$/, "")}:11434`;
+    } else if (/^[^:/?#]+\/?$/.test(candidate)) {
+      candidate = `${candidate.replace(/\/$/, "")}:11434`;
+    }
+  }
   try {
-    const url = new URL(value.startsWith("http://") || value.startsWith("https://") ? value : `http://${value}`);
+    const url = new URL(hasScheme ? candidate : `http://${candidate}`);
     if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) return null;
     if (url.pathname !== "/" && url.pathname !== "") return null;
     return url.origin;
@@ -75,8 +92,13 @@ export async function controlOllama(
 
   try {
     const inventoryPath = request.action === "load" ? "/api/tags" : "/api/ps";
-    const inventoryResponse = await transport(host + inventoryPath, { signal: AbortSignal.timeout(3000) });
-    const inventory = inventoryResponse.ok ? await boundedJson(inventoryResponse) : null;
+    const inventoryResponse = await transport(host + inventoryPath, { redirect: "error", signal: AbortSignal.timeout(3000) });
+    let inventory: any = null;
+    if (inventoryResponse.ok) {
+      inventory = await boundedJson(inventoryResponse);
+    } else {
+      await inventoryResponse.body?.cancel();
+    }
     if (!inventory) return { ok: false, action: request.action, model: request.model, message: "Ollama inventory is unavailable" };
     const names = namesFrom(inventory);
     if (!names.has(request.model)) {
@@ -92,12 +114,30 @@ export async function controlOllama(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: request.model, prompt: "", stream: false, keep_alive: request.action === "load" ? -1 : 0 }),
+      redirect: "error",
       signal: AbortSignal.timeout(120000),
     });
     // Consume and bound the response even though no generated text is needed.
-    const payload = response.ok ? await boundedJson(response) : null;
-    if (!response.ok || !payload) {
-      return { ok: false, action: request.action, model: request.model, message: `Ollama ${request.action} failed (HTTP ${response.status})` };
+    let payload: any = null;
+    if (response.ok) {
+      payload = await boundedJson(response);
+    } else {
+      await response.body?.cancel();
+    }
+    if (!response.ok || !payload || payload.error || payload.done === false) {
+      const detail = typeof payload?.error === "string" && payload.error.trim()
+        ? `: ${payload.error.trim().slice(0, 160)}`
+        : "";
+      return {
+        ok: false,
+        action: request.action,
+        model: request.model,
+        message: detail
+          ? `Ollama ${request.action} failed${detail}`
+          : !response.ok
+            ? `Ollama ${request.action} failed (HTTP ${response.status})`
+            : `Ollama ${request.action} did not complete`,
+      };
     }
     return {
       ok: true,
@@ -135,11 +175,20 @@ export async function readBoundedInput(stream: AsyncIterable<Uint8Array | string
 
 if (import.meta.main) {
   let result: OllamaControlResult;
-  const input = await readBoundedInput(process.stdin);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const input = await Promise.race([
+    readBoundedInput(process.stdin),
+    new Promise<"timeout">(resolve => {
+      timer = setTimeout(() => resolve("timeout"), INPUT_TIMEOUT_MS);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
   try {
-    result = input === null
-      ? { ok: false, action: "", model: "", message: "Ollama control input exceeded 4 KiB" }
-      : await controlOllama(JSON.parse(input));
+    result = input === "timeout"
+      ? { ok: false, action: "", model: "", message: "Ollama control input timed out" }
+      : input === null
+        ? { ok: false, action: "", model: "", message: "Ollama control input exceeded 4 KiB" }
+        : await controlOllama(JSON.parse(input));
   } catch {
     result = { ok: false, action: "", model: "", message: "Invalid Ollama control frame" };
   }

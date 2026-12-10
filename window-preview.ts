@@ -28,6 +28,16 @@ export function validWindowAddress(value: unknown): string | null {
   return /^0x[0-9a-f]+$/.test(address) ? address : null;
 }
 
+export function validGeometry(at: unknown, size: unknown): string | null {
+  if (
+    !Array.isArray(at) || !Array.isArray(size) ||
+    at.length < 2 || size.length < 2 ||
+    ![at[0], at[1], size[0], size[1]].every(n => typeof n === "number" && Number.isFinite(n)) ||
+    size[0] < 20 || size[1] < 20
+  ) return null;
+  return `${at[0]},${at[1]} ${size[0]}x${size[1]}`;
+}
+
 export const PREVIEW_PREFIX = "infomarchy-preview-";
 export const PREVIEW_TTL_MS = 5 * 60 * 1000;
 
@@ -127,16 +137,22 @@ export async function terminate(proc: Child, graceMs = 250): Promise<void> {
     await Promise.race([proc.exited, new Promise(resolve => setTimeout(resolve, graceMs))]);
   }
 }
-async function withDeadline<T>(promise: Promise<T>, proc: Child, ms = STAGE_TIMEOUT_MS): Promise<T | null> {
+export async function withDeadline<T>(promise: Promise<T>, proc: Child, ms = STAGE_TIMEOUT_MS): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const expiry = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ms); });
   try {
     const result = await Promise.race([promise, expiry]);
-    if (result === null) await terminate(proc);
+    if (result === null) {
+      promise.catch(() => {});
+      await terminate(proc);
+    }
     return result;
+  } catch {
+    await terminate(proc);
+    return null;
   } finally { if (timer) clearTimeout(timer); }
 }
-async function readBounded(stream: ReadableStream<Uint8Array>, limit = MAX_PREVIEW_BYTES): Promise<Uint8Array> {
+export async function readBounded(stream: ReadableStream<Uint8Array>, limit = MAX_PREVIEW_BYTES): Promise<Uint8Array> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let length = 0;
@@ -145,7 +161,10 @@ async function readBounded(stream: ReadableStream<Uint8Array>, limit = MAX_PREVI
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > limit) throw new Error("preview output limit exceeded");
+      if (length > limit) {
+        await reader.cancel().catch(() => {});
+        throw new Error("preview output limit exceeded");
+      }
       chunks.push(value);
     }
   } finally {
@@ -168,20 +187,20 @@ if (import.meta.main) {
     process.exit(removed ? 0 : 7);
   }
   const address = validWindowAddress(process.argv[2]);
-  if (!address || !Bun.which("grim") || !Bun.which("magick")) process.exit(2);
+  if (!address || !Bun.which("hyprctl") || !Bun.which("grim") || !Bun.which("magick")) process.exit(2);
   const clientsProc = Bun.spawn(["hyprctl", "clients", "-j"], { stdout: "pipe", stderr: "ignore" });
-  const clientsRaw = await withDeadline(readBounded(clientsProc.stdout, MAX_PREVIEW_BYTES), clientsProc);
-  if (!clientsRaw) process.exit(6);
+  const clientsResult = await withDeadline(Promise.all([clientsProc.exited, readBounded(clientsProc.stdout, MAX_PREVIEW_BYTES)]), clientsProc);
+  const [clientsExit, clientsRaw] = clientsResult || [1, new Uint8Array(0)];
+  if (clientsExit !== 0 || clientsRaw.byteLength === 0) process.exit(6);
   let clients: any[] = [];
   try { const parsed = JSON.parse(new TextDecoder().decode(clientsRaw)); clients = Array.isArray(parsed) ? parsed : []; } catch { process.exit(6); }
   const client = clients.find((item: any) => item && typeof item === "object" && String(item.address || "").toLowerCase() === address);
-  const at = client?.at, size = client?.size;
-  if (!Array.isArray(at) || !Array.isArray(size) || size[0] < 20 || size[1] < 20) process.exit(3);
+  const geometry = validGeometry(client?.at, client?.size);
+  if (!geometry) process.exit(3);
   reapPreviewDirectories();
   const target = createPreviewTarget();
   let keepTarget = false;
   try {
-    const geometry = `${at[0]},${at[1]} ${size[0]}x${size[1]}`;
     const grim = Bun.spawn(["grim", "-g", geometry, "-"], { stdout: "pipe", stderr: "ignore" });
     const grimResult = await withDeadline(Promise.all([grim.exited, readBounded(grim.stdout, MAX_RAW_CAPTURE_BYTES)]), grim);
     const [grimExit, raw] = grimResult || [1, new Uint8Array(0)];

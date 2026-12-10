@@ -29,7 +29,9 @@ export type ContainerRow = {
 export const DOCKER_BIN = "/usr/bin/docker";
 export const PODMAN_BIN = "/usr/bin/podman";
 export const MAX_CONTAINERS = 32;
+export const MAX_PARSED_CONTAINERS = 512;
 export const MAX_INPUT_BYTES = 4096;
+export const INPUT_TIMEOUT_MS = 5000;
 export const MAX_LIST_BYTES = 256 * 1024;
 const CONTAINER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
 const CONTAINER_ID = /^[a-f0-9]{12,64}$/i;
@@ -87,7 +89,7 @@ function composeField(labels: unknown, key: "project" | "service"): string {
     return slug((labels as any)[needle]);
   }
   const text = String(labels || "");
-  const match = text.match(new RegExp(`${needle.replace(/\./g, "\\.")}=([^,]+)`));
+  const match = text.match(new RegExp(`(?:^|,)${needle.replace(/\./g, "\\.")}=([^,]+)`));
   return slug(match?.[1]);
 }
 
@@ -147,12 +149,12 @@ function recordsFrom(text: string): unknown[] {
   if (raw.startsWith("[")) {
     try {
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.slice(0, MAX_CONTAINERS + 1) : [];
+      return Array.isArray(parsed) ? parsed.slice(0, MAX_PARSED_CONTAINERS) : [];
     } catch { return []; }
   }
   const out: unknown[] = [];
   for (const line of raw.split("\n")) {
-    if (out.length > MAX_CONTAINERS) break;
+    if (out.length >= MAX_PARSED_CONTAINERS) break;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) continue;
     try { out.push(JSON.parse(trimmed)); } catch {}
@@ -160,11 +162,11 @@ function recordsFrom(text: string): unknown[] {
   return out;
 }
 
-export function parseContainerList(text: string): ContainerRow[] {
+function parseAllContainers(text: string): ContainerRow[] {
   const seen = new Set<string>();
   const items: ContainerRow[] = [];
   for (const record of recordsFrom(text)) {
-    if (items.length >= MAX_CONTAINERS) break;
+    if (items.length >= MAX_PARSED_CONTAINERS) break;
     const row = parseContainerRecord(record);
     if (!row || seen.has(row.name)) continue;
     seen.add(row.name);
@@ -176,6 +178,10 @@ export function parseContainerList(text: string): ContainerRow[] {
   }
   items.sort((a, b) => Number(b.running) - Number(a.running) || a.label.localeCompare(b.label));
   return items;
+}
+
+export function parseContainerList(text: string): ContainerRow[] {
+  return parseAllContainers(text).slice(0, MAX_CONTAINERS);
 }
 
 async function defaultRun(argv: string[], timeoutMs: number): Promise<{ code: number; stdout: string }> {
@@ -239,7 +245,7 @@ export async function controlContainer(
 
   const listed = await run(containerListArgv(engine), 3000);
   if (listed.code !== 0) return { ok: false, action: request.action, name: request.name, message: "Container engine unavailable" };
-  const items = parseContainerList(listed.stdout);
+  const items = parseAllContainers(listed.stdout);
   const match = items.find(item => item.name === request.name);
   if (!match) return { ok: false, action: request.action, name: request.name, message: "Container is not in the live inventory" };
   if (request.action === "start" && match.running)
@@ -279,11 +285,20 @@ export async function readBoundedInput(stream: AsyncIterable<Uint8Array | string
 
 if (import.meta.main) {
   let result: ContainerControlResult;
-  const input = await readBoundedInput(process.stdin);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const input = await Promise.race([
+    readBoundedInput(process.stdin),
+    new Promise<"timeout">(resolve => {
+      timer = setTimeout(() => resolve("timeout"), INPUT_TIMEOUT_MS);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
   try {
-    result = input === null
-      ? { ok: false, action: "", name: "", message: "Container control input exceeded 4 KiB" }
-      : await controlContainer(JSON.parse(input));
+    result = input === "timeout"
+      ? { ok: false, action: "", name: "", message: "Container control input timed out" }
+      : input === null
+        ? { ok: false, action: "", name: "", message: "Container control input exceeded 4 KiB" }
+        : await controlContainer(JSON.parse(input));
   } catch {
     result = { ok: false, action: "", name: "", message: "Invalid container control frame" };
   }

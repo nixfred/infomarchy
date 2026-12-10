@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   emptyFleetStore, fleetEnabled, fleetHostsFromEnv, fleetRefreshDue, fleetSnapshot,
-  parseAgents, parseFleetStoreText, refreshFleet, FLEET_REFRESH_MS, type FleetRunner,
+  parseAgents, parseFleetStoreText, refreshFleet, validHost, validLabel, FLEET_REFRESH_MS, type FleetRunner,
 } from "./fleet-remote";
 
 const fakeProviderOf = (cmd: string[]): string | null => {
@@ -48,6 +48,14 @@ describe("fleetHostsFromEnv", () => {
 
   test("falls back to the host as label when the label half is invalid", () => {
     expect(fleetHostsFromEnv({ INFOMARCHY_FLEET_HOSTS: "$(evil)=safe-host" })).toEqual([{ label: "safe-host", host: "safe-host" }]);
+  });
+
+  test("validHost and validLabel validate single values without list splitting", () => {
+    expect(validHost("good-host")).toBe("good-host");
+    expect(validHost("bad,good-host")).toBe("");
+    expect(validHost("label=good-host")).toBe("");
+    expect(validLabel("Studio Mac", "alpha")).toBe("Studio Mac");
+    expect(validLabel("Bad,Label=alpha", "alpha")).toBe("alpha");
   });
 });
 

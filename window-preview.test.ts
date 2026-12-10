@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, closeSync, constants, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { createPreviewTarget, validWindowAddress, reapPreviewDirectories, expiredPreviewDirectories, looksLikeOurPreviewDirectory, ownedPreviewDirectory, removePreviewArtifact, terminate, PREVIEW_PREFIX } from "./window-preview";
+import { createPreviewTarget, validWindowAddress, validGeometry, reapPreviewDirectories, expiredPreviewDirectories, looksLikeOurPreviewDirectory, ownedPreviewDirectory, removePreviewArtifact, terminate, withDeadline, readBounded, PREVIEW_PREFIX } from "./window-preview";
 
 const cleanup: string[] = [];
 afterEach(() => {
@@ -173,5 +173,93 @@ describe("explicit artifact removal and firm deadlines", () => {
     expect(proc.exitCode !== null || proc.signalCode !== null).toBe(true);
     expect(proc.signalCode).toBe("SIGKILL");
     expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  test("withDeadline reaps the child and returns null when readBounded exceeds its output limit", async () => {
+    const proc = Bun.spawn(
+      ["bun", "-e", "process.stdout.write(Buffer.alloc(4096, 65)); setInterval(() => {}, 1000);"],
+      { stdout: "pipe", stderr: "ignore" },
+    );
+    const result = await withDeadline(readBounded(proc.stdout, 512), proc, 3000);
+    expect(result).toBeNull();
+    expect(proc.exitCode !== null || proc.signalCode !== null).toBe(true);
+  });
+
+  test("oversized stage output exits cleanly with no leftover preview directory", async () => {
+    const base = mkdtempSync(join(tmpdir(), "infomarchy-preview-oversize-"));
+    cleanup.push(base);
+    const fakeBin = join(base, "bin");
+    mkdirSync(fakeBin, { mode: 0o700 });
+    const install = (name: string, body: string) => {
+      const path = join(fakeBin, name);
+      writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+      chmodSync(path, 0o700);
+    };
+    install("hyprctl", "printf '%s' '[{\"address\":\"0xabc\",\"at\":[0,0],\"size\":[100,80]}]'");
+    install("grim", "printf '%s' 'raw-bytes'");
+    // Emit >4 MiB (> MAX_PREVIEW_BYTES) and then wait so reaping is exercised.
+    install("magick", "dd if=/dev/zero bs=65536 count=70 2>/dev/null; sleep 10");
+    const proc = Bun.spawn(["bun", join(import.meta.dir, "window-preview.ts"), "0xabc"], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH || ""}`, TMPDIR: base },
+    });
+    const stderr = await new Response(proc.stderr).text();
+    const exit = await proc.exited;
+    expect(exit).toBe(5);
+    expect(stderr.trim()).toBe("");
+    expect(reapPreviewDirectories(base, 0, Date.now() + 1000)).toBe(0);
+  });
+
+  test("exits 2 cleanly when hyprctl is missing from PATH", async () => {
+    const base = mkdtempSync(join(tmpdir(), "infomarchy-preview-nohypr-"));
+    cleanup.push(base);
+    const fakeBin = join(base, "bin");
+    mkdirSync(fakeBin, { mode: 0o700 });
+    for (const name of ["grim", "magick"]) {
+      const path = join(fakeBin, name);
+      writeFileSync(path, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      chmodSync(path, 0o700);
+    }
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "window-preview.ts"), "0xabc"], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, PATH: fakeBin, TMPDIR: base },
+    });
+    const stderr = await new Response(proc.stderr).text();
+    expect(await proc.exited).toBe(2);
+    expect(stderr.trim()).toBe("");
+  });
+
+  test("rejects NaN, Infinity, string, and short geometry tuples", async () => {
+    expect(validGeometry([0, 0], [100, 80])).toBe("0,0 100x80");
+    expect(validGeometry([NaN, 0], [100, 80])).toBeNull();
+    expect(validGeometry([0, Infinity], [100, 80])).toBeNull();
+    expect(validGeometry(["0", 0], [100, 80])).toBeNull();
+    expect(validGeometry([0, 0], ["100", "80"])).toBeNull();
+    expect(validGeometry([0], [100, 80])).toBeNull();
+    expect(validGeometry([0, 0], [100])).toBeNull();
+    expect(validGeometry([0, 0], [19, 80])).toBeNull();
+
+    const base = mkdtempSync(join(tmpdir(), "infomarchy-preview-badgeom-"));
+    cleanup.push(base);
+    const fakeBin = join(base, "bin");
+    mkdirSync(fakeBin, { mode: 0o700 });
+    const grimRan = join(base, "grim-ran");
+    const install = (name: string, body: string) => {
+      const path = join(fakeBin, name);
+      writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+      chmodSync(path, 0o700);
+    };
+    install("hyprctl", "printf '%s' '[{\"address\":\"0xabc\",\"at\":[\"0\",0],\"size\":[\"100\",\"80\"]}]'");
+    install("grim", `touch "${grimRan}"`);
+    install("magick", "cat");
+    const proc = Bun.spawn(["bun", join(import.meta.dir, "window-preview.ts"), "0xabc"], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH || ""}`, TMPDIR: base },
+    });
+    expect(await proc.exited).toBe(3);
+    expect(() => lstatSync(grimRan)).toThrow();
   });
 });

@@ -67,10 +67,10 @@ const MAX_TEXT = 120;
 // It is shell-quoted into the probe, so it is validated like every other id.
 const DEFAULT_REMOTE_COLLECTOR = "$HOME/.config/omarchy/plugins/nixfred.infomarchy/collector.ts";
 const REMOTE_PATH_RE = /^[A-Za-z0-9_$@%+=:,.\/-]{1,512}$/;
-// bun installs to ~/.bun/bin, which a non-interactive ssh does not have on
-// PATH — the shell reads .bashrc only when interactive. Look in both places
-// rather than requiring the operator to fix their remote shell profile.
-const PROBE_PREAMBLE = 'B=$(command -v bun || echo "$HOME/.bun/bin/bun"); [ -x "$B" ] || { echo FLEET_SESSIONS_UNSUPPORTED; exit 0; }';
+// bun often lives outside non-interactive ssh PATH (e.g. ~/.bun/bin, mise
+// shims, or ~/.local/bin) because shells skip .bashrc when non-interactive.
+// Check PATH and common user install locations rather than requiring remote profile edits.
+const PROBE_PREAMBLE = 'B=$(command -v bun 2>/dev/null || true); for p in "$B" "$HOME/.bun/bin/bun" "$HOME/.local/share/mise/shims/bun" "$HOME/.local/bin/bun"; do [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ] && { B="$p"; break; }; done; [ -n "$B" ] && [ -f "$B" ] && [ -x "$B" ] || { echo FLEET_SESSIONS_UNSUPPORTED; exit 0; }';
 
 export function remoteCollectorPath(env: NodeJS.Dict<string> | NodeJS.ProcessEnv = process.env): string {
   const configured = String(env.INFOMARCHY_FLEET_REMOTE_PATH || "").trim();
@@ -134,10 +134,10 @@ export function normalizeSession(raw: unknown): FleetSessionRow | null {
   const source = raw as Record<string, unknown>;
   const provider = text(source.provider, 32);
   if (!provider) return null;
-  // "waiting" and "done" are the only states the desk renders; anything else
-  // from a newer or stranger remote becomes no signal rather than a surprise.
+  // "waiting", "blocked", and "done" are the states the desk renders; anything
+  // else from a newer or stranger remote becomes no signal rather than a surprise.
   const attentionRaw = text(source.attention, 16);
-  const attention = attentionRaw === "waiting" || attentionRaw === "done" ? attentionRaw : "";
+  const attention = attentionRaw === "waiting" || attentionRaw === "blocked" || attentionRaw === "done" ? attentionRaw : "";
   return {
     provider,
     pid: Math.floor(finite(source.pid)),
@@ -154,7 +154,7 @@ export function normalizeSession(raw: unknown): FleetSessionRow | null {
 export function parseSessions(output: string): { status: FleetSessionHostResult["status"]; sessions: FleetSessionRow[] } {
   const body = String(output || "").trim();
   if (!body) return { status: "error", sessions: [] };
-  if (body.includes("FLEET_SESSIONS_UNSUPPORTED")) return { status: "unsupported", sessions: [] };
+  if (body === "FLEET_SESSIONS_UNSUPPORTED") return { status: "unsupported", sessions: [] };
   let parsed: unknown;
   try { parsed = JSON.parse(body); } catch { return { status: "unsupported", sessions: [] }; }
   // An older Infomarchy that does not know --fleet-sessions prints its ordinary
@@ -250,12 +250,12 @@ export function mergeFleetSessions(rows: any[], store: FleetSessionStore): any[]
   const byHost = new Map(store.results.map(result => [result.host, result]));
   return rows.map(row => {
     const result = byHost.get(String(row?.host || ""));
-    if (!result || result.status !== "ok") return row;
+    if (!row?.ok || !result || result.status !== "ok") return row;
     return {
       ...row,
       sessions: result.sessions,
       // The card needs this without walking the list to decide whether to glow.
-      needsYou: result.sessions.filter(session => session.attention === "waiting").length,
+      needsYou: result.sessions.filter(session => session.attention === "waiting" || session.attention === "blocked").length,
     };
   });
 }

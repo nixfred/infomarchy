@@ -25,7 +25,7 @@
 // sh-compatible (WSL, Git Bash, MSYS); a host whose ssh shell is cmd or
 // PowerShell answers the probe with nothing usable and reads `unreadable`
 // rather than anything invented.
-import { parseHostList, type FleetHostConfig, type FleetRunner } from "./fleet-remote";
+import { parseHostList, validHost, validLabel, type FleetHostConfig, type FleetRunner } from "./fleet-remote";
 
 export type HermesHostStatus = "ok" | "unreadable" | "unreachable";
 export type HermesStaleLevel = "fresh" | "stale" | "critical";
@@ -206,7 +206,7 @@ function normalizeFacts(raw: unknown): HermesHostFacts | null {
   const items = Array.isArray(s.approvals?.items)
     ? s.approvals.items.slice(0, MAX_APPROVAL_ITEMS).filter((i: any) => i && typeof i === "object").map((i: any) => ({ kind: safeText(i.kind, 16), summary: safeText(i.summary, 80), ageSec: Math.floor(finite(i.ageSec)) }))
     : [];
-  const age = (v: unknown) => (v === null || v === undefined ? null : Math.floor(finite(v)));
+  const age = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
   return {
     gateway: safeText(s.gateway, 24), activeAgents: Math.min(999, Math.floor(finite(s.activeAgents))),
     task: safeText(s.task, 80), activity: safeText(s.activity, 60),
@@ -222,12 +222,12 @@ export function normalizeHermesHostsStore(raw: unknown): HermesHostsStore {
   for (const entry of Array.isArray(source.results) ? source.results.slice(0, MAX_HOSTS) : []) {
     if (!entry || typeof entry !== "object") continue;
     const e = entry as Record<string, unknown>;
-    const parsed = parseHostList(String(e.host ?? ""));
-    if (!parsed.length) continue;
+    const host = validHost(typeof e.host === "string" ? e.host : "");
+    if (!host) continue;
     const status: HermesHostStatus = e.status === "ok" || e.status === "unreadable" ? e.status : "unreachable";
     results.push({
-      label: parseHostList(`${String(e.label ?? "")}=${parsed[0].host}`)[0]?.label || parsed[0].host,
-      host: parsed[0].host, status, checkedAt: finite(e.checkedAt), lastGoodAt: finite(e.lastGoodAt),
+      label: validLabel(typeof e.label === "string" ? e.label : "", host),
+      host, status, checkedAt: finite(e.checkedAt), lastGoodAt: finite(e.lastGoodAt),
       facts: status === "ok" ? normalizeFacts(e.facts) : null,
     });
   }
@@ -253,7 +253,7 @@ async function probeHost(config: FleetHostConfig, previous: HermesHostResult | u
   // runner folds them together, and a host that is up always prints the marker.
   if (!output.includes(MARK_OK)) return { ...base, status: "unreachable", lastGoodAt: previous?.lastGoodAt || 0, facts: null };
   const facts = parseHermesProbe(output);
-  if (!facts) return { ...base, status: "unreadable", lastGoodAt: now, facts: null };
+  if (!facts) return { ...base, status: "unreadable", lastGoodAt: previous?.lastGoodAt || 0, facts: null };
   return { ...base, status: "ok", lastGoodAt: now, facts };
 }
 
