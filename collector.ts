@@ -2556,12 +2556,20 @@ async function liveSessions(pids: number[], options: { light?: boolean } = {}) {
 
 // ---------------------------------------------------------------- AI history
 // Every redaction rule below needs one of these literals to match at all, so
-// text without any of them cannot change and skips the twelve-regex chain.
+// text without any of them cannot change and skips the regex chain.
 // Each poll redacts every prompt it reads (about 7,700 on a busy desk, six in
 // a hundred of which mention anything credential-shaped), and the chain was
 // the largest single cost in the collector's own CPU. The test suite checks
 // this prefilter against the full chain on thousands of generated strings.
 const CREDENTIAL_HINT = /-----begin|eyj|:\/\/|akia|asia|aiza|xox|secret|token|password|passwd|api[_ -]?key|apikey|private_key|access_key|auth|sk[-_]|gh[opusr]_|github_pat_|xai-|glpat-|hf_|npm_|ntn_|crsr_/i;
+// Titles and history excerpts can end mid-quote. Consume escaped characters
+// together and mask through the end when the closing quote is missing.
+const quotedCredential = /(?:"(?:[^"\\]|\\[\s\S])*(?:"|\\?$)|'(?:[^'\\]|\\[\s\S])*(?:'|\\?$))/.source;
+const credentialValue = "(?:" + quotedCredential + "|[^\\s\"']+)";
+const envCredential = new RegExp(/\b([A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*\s*=\s*)/.source + credentialValue, "g");
+const flagCredential = new RegExp(/(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|token|password|passwd|secret)\b(?:\s+|=))/.source + credentialValue, "gi");
+const labeledCredential = new RegExp(/(\b(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|token|password|passwd|secret)\b\s*(?:is\b|=|:)\s*)/.source + credentialValue, "gi");
+const jsonCredential = new RegExp(/(["'](?:api[_ -]?key|(?:access|auth|refresh)[_ -]?token|token|password|passwd|(?:client[_ -]?)?secret|authorization)["']\s*:\s*)/.source + quotedCredential, "gi");
 export function redactCredentials(value: unknown): string {
   const text = String(typeof value === "object" ? "" : (value || ""));
   return CREDENTIAL_HINT.test(text) ? redactCredentialsFull(text) : text;
@@ -2577,16 +2585,17 @@ export function redactCredentialsFull(value: unknown): string {
     .replace(/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, "$1[redacted]")
     .replace(/\b(AIza)[A-Za-z0-9_-]{20,}\b/g, "$1[redacted]")
     .replace(/\b(xox[abprs]-)[A-Za-z0-9-]{10,}\b/g, "$1[redacted]")
-    .replace(/\b([A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*)(\s*=\s*)(?:"[^"]{4,}"|'[^']{4,}'|[^\s"']{4,})/g, "$1$2[redacted]")
+    .replace(jsonCredential, "$1[redacted]")
+    .replace(envCredential, "$1[redacted]")
     // Common token formats. Keep a small prefix so the redaction is still recognizable.
     .replace(/\b(sk-(?:proj-|ant-)?|sk[_-](?:live|test)_|gh[opusr]_|github_pat_|xai-|glpat-|hf_|npm_|ntn_|crsr_)[A-Za-z0-9_-]{12,}\b/gi, "$1[redacted]")
     .replace(/\b(authorization\s*:\s*(?:bearer|basic)\s+)[^\s"']+/gi, "$1[redacted]")
     // Credential CLI flags, with either a separate value or --flag=value.
-    .replace(/(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|token|password|passwd|secret))\b(\s+|=)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, "$1$2[redacted]")
+    .replace(flagCredential, "$1[redacted]")
     // Credentials pasted as explicit assignments or natural-language "token/key: value" pairs.
     // An explicitly labeled credential is redacted whatever its length —
     // "password: hunter2" is still a password.
-    .replace(/\b(api[_ -]?key|access[_ -]?token|auth[_ -]?token|token|password|passwd|secret)\b(\s*(?:is|=|:)\s*)(?:"[^"]+"|'[^']+'|[^\s"']+)/gi, "$1$2[redacted]");
+    .replace(labeledCredential, "$1[redacted]");
 }
 export function safePrompt(value: unknown): string {
   return redactCredentials(value).replace(TOPIC_CONTROL_CHARS, "").slice(0, 140);
@@ -3975,8 +3984,9 @@ const MAX_GROK_TURN_IDS = 512;
 // readJson refuses a prev file over MAX_JSON_NODES, which would lose every
 // other field kept there, so the Grok entries stay well under it.
 const MAX_GROK_PREV_NODES = 20_000;
-const GROK_USAGE_VERSION = "grok-usage-v3";
-const GROK_TURN_NEEDLE = Buffer.from('"sessionUpdate":"turn_completed"');
+// Revisit offsets that skipped valid records with whitespace around the colon.
+const GROK_USAGE_VERSION = "grok-usage-v4";
+const GROK_TURN_NEEDLE = Buffer.from('"turn_completed"');
 let currentGrokUsageFiles: any = null;
 
 function nToken(value: unknown): number {

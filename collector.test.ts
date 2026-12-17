@@ -844,6 +844,15 @@ describe("Grok per-turn usage", () => {
     expect(entry.lifetime["grok-4.6-build"]).toEqual({ inputTokens: 24_076, outputTokens: 3_500, cacheReadInputTokens: 310_000, cacheCreationInputTokens: 0 });
   });
 
+  test("Grok JSON spacing does not change usage or deduplication", () => {
+    const entry = emptyGrokFileEntry();
+    const line = grokTurnLine(GROK_SID, "spaced", at(7, 10), { m: { input: 11, cached: 3, output: 2 } });
+    const spaced = line.replace('"sessionUpdate":', '"sessionUpdate" \t: ');
+    fold(entry, spaced + "\n" + spaced + "\n");
+    expect(entry.turns).toBe(1);
+    expect(dayTotal(entry, days[1])).toBe(10);
+  });
+
   test("a turn goes into the local day it completed", () => {
     const entry = emptyGrokFileEntry();
     fold(entry, [
@@ -966,7 +975,7 @@ describe("Grok per-turn usage", () => {
       return ["/grok/sessions/g/session-" + i + "/updates.jsonl", entry];
     });
     const out = grokUsageFilesForPrev(entries, dayKeys);
-    expect(out.v).toBe("grok-usage-v3");
+    expect(out.v).toBe("grok-usage-v4");
     const text = JSON.stringify({ grokUsageFiles: out, topicSummaries: {}, sessionNotifications: [] });
     expect(text.length).toBeLessThan(2 * 1024 * 1024);
     expect(parseJsonBounded(text)).not.toBeNull();
@@ -1121,12 +1130,12 @@ describe("Grok per-turn usage in a real collector run", () => {
     const today = new Date().toISOString().slice(0, 10);
     writeFileSync(join(state, "prev-bg.json"), JSON.stringify({
       grokLocalUsage: { identity: "1", record: { name: "Grok", ready: true, todayTotalTokens: 5_108_824, limits: [] } },
-      grokUsageFiles: { v: "grok-usage-v2", files: { [path]: { ino: file.ino, offset: file.size, skip: false, turns: 1, ids: "", lifetime: {}, days: { [today]: { m: 5_108_824 } } } } },
+      grokUsageFiles: { v: "grok-usage-v3", files: { [path]: { ino: file.ino, offset: file.size, skip: false, turns: 1, ids: "", lifetime: {}, days: { [today]: { m: 5_108_824 } } } } },
     }));
     expect((await run(root)).ai.usage.grok.todayTotalTokens).toBe(10_036);
     const written = prevOf(root);
     expect(written.grokLocalUsage).toBeUndefined();
-    expect(written.grokUsageFiles.v).toBe("grok-usage-v3");
+    expect(written.grokUsageFiles.v).toBe("grok-usage-v4");
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -1139,7 +1148,7 @@ describe("Grok per-turn usage in a real collector run", () => {
     writeFileSync(path, grokTurnLine(GROK_SID, "p-1", todayAt(1), { m: { input: 999, cached: 0, output: 0 } }) + "\n");
     const file = lstatSync(path);
     const yesterday = new Date(dayStart() - 3_600_000).toISOString().slice(0, 10);
-    writeFileSync(join(state, "prev-bg.json"), JSON.stringify({ grokUsageFiles: { v: "grok-usage-v3", files: { [path]: {
+    writeFileSync(join(state, "prev-bg.json"), JSON.stringify({ grokUsageFiles: { v: "grok-usage-v4", files: { [path]: {
       ino: file.ino, offset: file.size, skip: false, turns: 1, ids: "abc",
       lifetime: { m: { inputTokens: 500, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } },
       days: { [yesterday]: { m: 500 } },
@@ -1546,6 +1555,15 @@ describe("third-pass findings (Astra, 2026-09-05)", () => {
     expect(safePrompt("token: example_plain_secret_123")).toBe("token: [redacted]");
     expect(safePrompt("password: hunter2")).toBe("password: [redacted]");
     expect(safePrompt("the token bucket algorithm")).toBe("the token bucket algorithm");
+  });
+
+  test("quoted credentials stay hidden with escaped quotes or clipped input", () => {
+    const text = JSON.stringify({ password: 'left" right', apiKey: "sample", Authorization: "Bearer example", ok: true });
+    expect(safePrompt(text)).toBe('{"password":[redacted],"apiKey":[redacted],"Authorization":[redacted],"ok":true}');
+    expect(safePrompt("DB_PASSWORD=ab next")).toBe("DB_PASSWORD=[redacted] next");
+    expect(safePrompt("password: \"unfinished value")).toBe("password: [redacted]");
+    expect(safePrompt("--token 'unfinished value")).toBe("--token [redacted]");
+    expect(safePrompt("token issue reported")).toBe("token issue reported");
   });
 
   test("only the executable identifies an agent unless it is an interpreter", () => {
