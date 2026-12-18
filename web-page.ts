@@ -157,6 +157,12 @@ export function filterWebSnapshot(snapshot: any, privacy = true): any {
         counts: counts(ai.github?.counts, ["commit", "pr", "review", "issue", "comment", "other"]), login: "",
       }, usage,
       projects: take(ai.projects, 8).map(project),
+      ...(Array.isArray(ai.modelServers) ? { modelServers: take(ai.modelServers, 4).map((server, index) => ({
+        label: privacy ? "Server " + (index + 1) : String(server?.label || "").slice(0, 24),
+        up: server?.up === true,
+        models: privacy ? [] : take(server?.models, 8).filter(name => typeof name === "string"),
+        peers: server?.peers ? { count: Number(server.peers.count) || 0, connections: Number(server.peers.connections) || 0 } : null,
+      })) } : {}),
       providers: ollama && typeof ollama === "object" ? { ollama: {
         ...pick(ollama, ["present", "up"]),
         loaded: take(ollama.loaded, 8).map(m => pick(m, ["name"])),
@@ -714,7 +720,14 @@ function renderRecent(snap: any, prefs: DashPrefs = parseDashPrefs({}), theme: T
 function renderLocalAi(snap: any, prefs: DashPrefs = parseDashPrefs({}), theme: ThemeColors = FALLBACK_THEME): string {
   const ol = snap.ai?.providers?.ollama && typeof snap.ai.providers.ollama === "object" ? snap.ai.providers.ollama : {};
   const m = meta("localAi", prefs);
-  if (!ol.present) return card("LOCAL AI", `<p class="meta">ollama not reachable</p>`, "", "localAi", m.on, m.order);
+  const servers = take(snap.ai?.modelServers, 4).map(server => {
+    const models = take(server?.models, 8).filter(name => typeof name === "string").join(", ");
+    const peers = server?.peers;
+    const activity = peers ? (Number(peers.count) || 0) + (peers.count === 1 ? " peer · " : " peers · ")
+      + (Number(peers.connections) || 0) + (peers.connections === 1 ? " connection" : " connections") : "Peers unavailable";
+    return `<div class="row"><span>${escapeHtml(server?.label, 24)} · ${server?.up ? "UP" : "API unavailable"} ${escapeHtml(models, 96)}</span><span class="meta">${activity}</span></div>`;
+  }).join("");
+  if (!ol.present) return card("LOCAL AI", servers || `<p class="meta">ollama not reachable</p>`, "", "localAi", m.on, m.order);
   const loaded = take(ol.loaded, 8).map((m: any) => String(m.name || "")).filter(Boolean);
   const models = take(ol.models, 12);
   const chips = loaded.length
@@ -723,7 +736,7 @@ function renderLocalAi(snap: any, prefs: DashPrefs = parseDashPrefs({}), theme: 
   const list = models.length
     ? models.map((m: any) => `<div class="row"><span>${escapeHtml(m.name, 64)}</span><span class="meta">${escapeHtml(m.parameterSize || fmtBytes(m.size), 24)}</span></div>`).join("")
     : `<p class="meta">no installed models</p>`;
-  return card("LOCAL AI", `<div class="chips">${chips}</div>${list}`, ol.up ? "up" : "down", "localAi", m.on, m.order);
+  return card("LOCAL AI", servers + `<div class="chips">${chips}</div>${list}`, ol.up ? "ollama up" : "ollama down", "localAi", m.on, m.order);
 }
 
 

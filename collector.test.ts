@@ -1,5 +1,74 @@
 import { sessionTitleTopic, projectNameSegment } from "./collector.ts";
-import { redactCredentials, redactCredentialsFull } from "./collector.ts";
+import { redactCredentials, redactCredentialsFull, modelServerConfig, modelServerState, modelPeers, shortcutHint } from "./collector.ts";
+
+describe("desk discovery", () => {
+  test("missing shortcuts are distinct from unavailable Hyprland data", () => {
+    const hide = { arg: "omarchy-shell infomarchy toggleDashboard" };
+    const show = { arg: "omarchy-shell shell toggle nixfred.infomarchy '{}'" };
+    expect(shortcutHint(null)).toBe("");
+    expect(shortcutHint([])).toContain("Configure keyboard shortcuts");
+    expect(shortcutHint([{ arg: "omarchy-shell infomarchy togglePrivacy" }])).toContain("No desk");
+    expect(shortcutHint([hide])).toContain("No overlay");
+    expect(shortcutHint([show])).toContain("No dashboard");
+    expect(shortcutHint([hide, show])).toBe("");
+    expect(shortcutHint([{ description: "Infomarchy: AI info desk" }, hide])).toBe("");
+  });
+
+  test("only four explicitly named unique local ports are watched", async () => {
+    expect(await modelServerState("")).toEqual([]);
+    expect([...modelServerConfig("bad:0,host:65536,http://remote:80,a:42,dup:42,b:8,c:1,d:65535,e:7")])
+      .toEqual([[42, "a"], [8, "b"], [1, "c"], [65535, "d"]]);
+  });
+
+  test("socket counts distinguish clients, connections, loopback and missing ss", () => {
+    expect(modelPeers(null)).toBeNull();
+    expect(modelPeers("garbage")).toBeNull();
+    expect(modelPeers("")).toEqual({ count: 0, connections: 0, addresses: [] });
+    const peers = ["127.0.0.1", "[::1]", "[::ffff:192.0.2.1]", "192.0.2.1", "[2001:db8::1]"];
+    expect(modelPeers(peers.map(ip => "0 0 *:8731 " + ip + ":2345").join("\n")))
+      .toEqual({ count: 2, connections: 3, addresses: ["192.0.2.1", "2001:db8::1"] });
+  });
+
+  test("model watcher handles both API prefixes, Ollama, malformed replies and redirects", async () => {
+    const paths: string[] = [];
+    let mode = "standard";
+    const fixture = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      const path = new URL(req.url).pathname;
+      paths.push(req.method + " " + path);
+      if (mode === "redirect") return Response.redirect(new URL("/unexpected", req.url));
+      if (mode === "bad") return Response.json({ data: "oops" });
+      if (mode === "large") return Response.json({ data: [], extra: "x".repeat(256 * 1024) });
+      if (path === "/api/ps") return Response.json({ models: [{ name: "resident" }] });
+      if (mode === "prefix" && path === "/v1/models") return new Response("", { status: 404 });
+      return Response.json({ data: [{ id: "test-model" }, null, { id: {} }] });
+    } });
+    const read = async (label = "llama.cpp") => (await modelServerState(label + ":" + fixture.port))[0];
+    try {
+      expect(await read()).toMatchObject({ up: true, models: ["test-model"] });
+      mode = "prefix";
+      expect((await read("lemonade")).models).toEqual(["test-model"]);
+      expect((await read("ollama")).models).toEqual(["resident"]);
+      expect(paths).toEqual(["GET /v1/models", "GET /v1/models", "GET /api/v1/models", "GET /api/ps"]);
+      mode = "bad";
+      expect((await read()).up).toBe(false);
+      mode = "redirect";
+      expect((await read()).up).toBe(false);
+      expect(paths).not.toContain("GET /unexpected");
+      mode = "large";
+      expect((await read()).up).toBe(false);
+    } finally { fixture.stop(true); }
+  });
+
+  test("a stalled inventory cannot hold the desk open", async () => {
+    const fixture = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Promise<Response>(() => {}) });
+    try {
+      const start = performance.now();
+      const [row] = await modelServerState("stalled:" + fixture.port);
+      expect(row.up).toBe(false);
+      expect(performance.now() - start).toBeLessThan(2500);
+    } finally { fixture.stop(true); }
+  });
+});
 import { repoRootFromFs, commitCacheEntry } from "./collector.ts";
 import { statusHeadOid, parseGitStatus } from "./ai-ops.ts";
 import { parseTopicCache, planTopicJobs, parseTopicJobs, topicWorkerAlive, runTopicJobs } from "./collector.ts";

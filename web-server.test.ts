@@ -34,6 +34,21 @@ const base = {
   snapshot: { ts: 1, user: "larry", host: "box", machine: { externalIp: "203.0.113.9", net: { ssid: "secret", addr: "172.20.20.142", wireless: true, signal: -47, dev: "wlan0", rxRate: 2_420_000, txRate: 386_000 }, cpu: { pct: 27.4, load: [1.18, 0.92] }, mem: { pct: 44.4, used: 15_246_073_856, total: 34_359_738_368 }, disks: [{ mount: "/home/larry", size: 1_999_844_147_200, used: 816_043_786_240, pct: 40.8 }], ping: { ok: true, ms: 18.6 }, battery: { pct: 81, status: "Charging" }, temp: 52, uptime: 186_300 }, ai: { sessions: [{ provider: "hermes", project: "Halo", topic: "<img src=x onerror=alert(1)>" }], attention: [], recent: [{ provider: "opencode", project: "~/Work", text: "<script>alert(1)</script>", ts: Date.now() - 2 * 3600_000 }], heatmap: { start: 1, days: [1,2,3,4,5,6,7], cells: Array.from({ length: 168 }, () => [0, {}]) }, usageDays: ["2026-09-01","2026-09-02","2026-09-03","2026-09-04","2026-09-05","2026-09-06","2026-09-07"], usage: { grok: { name: "Grok", ready: true, tierLabel: "weekly", todayPrompts: 4, todaySessions: 2, todayTotalTokens: 4000, hasTokenData: true, dailyTokens: [0,0,0,0,0,100,50], models: [{ id: "grok-4.6", share: 0.75, todayTokens: 3000, sessions: 2 }], limits: [{ label: "WEEKLY", percent: 0.03, resetsAt: "2026-09-14T00:26:00-07:00" }], value: { lifetime: 1.2, today: 0.1, totals: { inputTokens: 100, outputTokens: 50, cacheReadInputTokens: 10, cacheCreationInputTokens: 0 } } }, claude: { name: "Claude Code", ready: true, tierLabel: "Max 5x", todayPrompts: 0, todayTotalTokens: 0, hasTokenData: false, authHelpText: "Claude Code's saved sign-in expired", limits: [{ label: "Session (5-hour)", percent: 0.16, resetsAt: "2026-09-07T13:10:00Z" }] } }, github: { login: "test-viewer", cells: Array.from({ length: 168 }, () => [0, {}, {}]), days: [1,2,3,4,5,6,7] }, gitea: { state: "ready", login: "gitea-user", days: [1,2,3,4,5,6,7], cells: [] }, providers: { ollama: { present: true, up: true, loaded: [{ name: "qwen3:8b" }], models: [{ name: "qwen3:8b", size: 1 }] } } } },
 };
 
+test("model servers render without Ollama and peer addresses never reach web viewers", () => {
+  const snap = { ai: { modelServers: [{ label: "halogen", models: ["<demo>"], up: true,
+    peers: { count: 1, connections: 2, addresses: ["192.0.2.100"] } }] } };
+  for (const privacy of [true, false]) {
+    const filtered = maskSnapshot(snap, privacy);
+    expect(JSON.stringify(filtered)).not.toContain("192.0.2.100");
+    const html = renderPage(filtered, "/");
+    expect(html).toContain("2 connections");
+    expect(html).not.toContain("ollama not reachable");
+    expect(html).not.toContain("<demo>");
+    expect(html.includes("halogen")).toBe(!privacy);
+    expect(html.includes("&lt;demo&gt;")).toBe(!privacy);
+  }
+});
+
 describe("web mode access control", () => {
   test("parses CIDRs and admits the phone LAN plus loopback", () => {
     expect(parseCidr("172.16.0.0/12")?.text).toBe("172.16.0.0/12");

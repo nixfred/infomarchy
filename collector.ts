@@ -13,6 +13,7 @@ import { randomUUID } from "crypto";
 import { setPriority } from "os";
 import { join, basename, dirname } from "path";
 import { isIP } from "net";
+import { get as httpGet } from "node:http";
 import { Database } from "bun:sqlite";
 import { localDayIndex, localDayStarts } from "./history-time";
 import { githubFetchEnabled, githubRefreshDue, githubRepoFromRemote, githubSnapshot, parseGithubStoreText, refreshGithubActivity } from "./github-activity";
@@ -295,21 +296,25 @@ export async function terminate(proc: { kill: (signal?: any) => void; exited: Pr
   }
 }
 async function run(cmd: string[], timeoutMs = 1500, cwd?: string, env?: Record<string, string>): Promise<string> {
+  return await runCommand(cmd, timeoutMs, cwd, env) ?? "";
+}
+// Socket enumeration needs to distinguish a successful empty result from failure.
+async function runCommand(cmd: string[], timeoutMs: number, cwd?: string, env?: Record<string, string>, requireSuccess = false): Promise<string | null> {
   try {
     const proc = Bun.spawn(cmd, { cwd, env, stdout: "pipe", stderr: "ignore" });
     let expired: ReturnType<typeof setTimeout> | null = null;
     const deadline = new Promise<null>(resolve => { expired = setTimeout(() => resolve(null), timeoutMs); });
     try {
       const out = await Promise.race([boundedStream(proc.stdout, MAX_COMMAND_BYTES), deadline]);
-      if (out === null) { await terminate(proc); return ""; }
+      if (out === null) { await terminate(proc); return null; }
       // Output complete; give the child a moment to exit on its own, then insist.
       await Promise.race([proc.exited, new Promise(resolve => setTimeout(resolve, KILL_GRACE_MS))]);
       await terminate(proc);
-      return out;
+      return requireSuccess && proc.exitCode !== 0 ? null : out;
     } finally {
       if (expired) clearTimeout(expired);
     }
-  } catch { return ""; }
+  } catch { return null; }
 }
 // Observational git in an agent cwd must not honour repo-configured helpers
 // (core.fsmonitor, hooks, diff.external, credential.helper, global/system
@@ -3435,6 +3440,102 @@ function opencodeHistory() {
     try { db?.close(); } catch {}
   }
 }
+export function shortcutHint(binds: unknown): string {
+  if (!Array.isArray(binds)) return "";
+  let dashboard = false, overlay = false;
+  for (const bind of binds) {
+    const arg = typeof bind?.arg === "string" ? bind.arg : "";
+    const description = typeof bind?.description === "string" ? bind.description : "";
+    dashboard ||= /\binfomarchy\s+toggleDashboard\b/i.test(arg) || /^Infomarchy: toggle wallpaper dashboard$/i.test(description);
+    overlay ||= /\btoggle\s+nixfred\.infomarchy\b/i.test(arg) || /^Infomarchy: AI info desk$/i.test(description);
+  }
+  if (dashboard && overlay) return "";
+  const missing = dashboard ? "No overlay shortcut" : overlay ? "No dashboard shortcut" : "No desk shortcuts";
+  return missing + " · README → Configure keyboard shortcuts";
+}
+
+export function modelServerConfig(raw: string) {
+  const servers = new Map<number, string>();
+  for (const part of raw.slice(0, 512).split(",")) {
+    const match = /^([a-zA-Z0-9][a-zA-Z0-9._-]{0,23}):([1-9]\d{0,4})$/.exec(part.trim());
+    if (!match || +match[2] > 65535 || servers.has(+match[2])) continue;
+    servers.set(+match[2], match[1]);
+    if (servers.size === 4) break;
+  }
+  return servers;
+}
+
+export function modelPeers(output: string | null) {
+  if (output === null) return null;
+  const peers = new Set<string>();
+  let connections = 0;
+  for (const line of output.split("\n")) {
+    if (!line.trim()) continue;
+    // ss -Htn state established omits the state column on some versions.
+    const endpoint = line.trim().split(/\s+/).at(-1)!;
+    const ip = endpoint.replace(/:\d+$/, "").replace(/^\[|\]$/g, "").split("%")[0].replace(/^::ffff:/i, "");
+    if (!isIP(ip)) return null;
+    if (ip === "::1" || ip.startsWith("127.")) continue;
+    connections++;
+    peers.add(ip);
+  }
+  return { connections, count: peers.size, addresses: [...peers].slice(0, 4) };
+}
+
+// Bun fetch can use HTTP_PROXY even for loopback. A direct HTTP request
+// bypasses that environment and never follows redirects.
+function localInventoryText(port: number, path: string): Promise<string | null> {
+  return new Promise(resolve => {
+    const req = httpGet({ hostname: "127.0.0.1", port, path, agent: false }, res => {
+      res.on("error", fail);
+      if (res.statusCode !== 200) return fail();
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      res.on("data", (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes > 256 * 1024) return fail();
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      });
+    });
+    const timer = setTimeout(fail, 450);
+    function fail() {
+      clearTimeout(timer);
+      resolve(null);
+      req.destroy();
+    }
+    req.on("error", fail);
+  });
+}
+
+async function serverInventory(port: number, path: string) {
+  const text = await localInventoryText(port, path);
+  const json = text && parseJsonBounded(text, 8192, 12);
+  const rows = path === "/api/ps" ? json?.models : json?.data;
+  if (!Array.isArray(rows)) return null;
+  return rows.slice(0, 8).map(row => {
+    const name = path === "/api/ps" ? row?.name : row?.id;
+    return typeof name === "string" && name.length <= 512 ? uiString(redactCredentials(name), 96) : "";
+  }).filter(Boolean);
+}
+
+export async function modelServerState(raw: string) {
+  return Promise.all([...modelServerConfig(raw)].map(async ([port, label]) => {
+    const ollama = label.toLowerCase() === "ollama";
+    const [models, sockets] = await Promise.all([
+      (async () => {
+        if (ollama) return serverInventory(port, "/api/ps");
+        return await serverInventory(port, "/v1/models") ?? await serverInventory(port, "/api/v1/models");
+      })(),
+      runCommand(["ss", "-Htn", "state", "established", "sport", "=", ":" + port], 500, undefined, undefined, true),
+    ]);
+    return { label, up: models !== null, models: models ?? [], peers: modelPeers(sockets) };
+  }));
+}
+
 async function ollamaState() {
   const host = process.env.OLLAMA_HOST || "http://127.0.0.1:11434";
   const base = host.startsWith("http") ? host : "http://" + host;
@@ -4531,7 +4632,7 @@ export function prepareSnapshot(value: unknown): { sanitized: any; payload: stri
   let sanitized = sanitizeForUi(value);
   // Optional remote data must never turn a valid local desk into an error frame.
   const overBudget = () => !structureWithinBudget(sanitized, MAX_JSON_NODES, MAX_JSON_DEPTH) || Buffer.byteLength(JSON.stringify(sanitized), "utf8") > MAX_SNAPSHOT_BYTES;
-  for (const optional of ["hermesHosts", "remoteRoster"]) {
+  for (const optional of ["modelServers", "shortcutHint", "hermesHosts", "remoteRoster"]) {
     if (sanitized?.ai?.[optional] !== undefined && overBudget()) delete sanitized.ai[optional];
   }
   if (!structureWithinBudget(sanitized, MAX_JSON_NODES, MAX_JSON_DEPTH)) throw new Error("snapshot structure exceeded budget");
@@ -4710,8 +4811,10 @@ async function runCollector() {
     return;
   }
   const pids = scanProcs();
-  const [cpuS, memS, diskS, netS, pingS, gpuS, sessions, ollama, externalIpS, github, gitea, containers, fleet, hermesUsage, hermesHosts] = await Promise.all([
+  const [cpuS, memS, diskS, netS, pingS, gpuS, sessions, ollama, externalIpS, github, gitea, containers, fleet, hermesUsage, hermesHosts, modelServers, binds] = await Promise.all([
     Promise.resolve(cpu()), Promise.resolve(mem()), disk(), net(), ping(), gpu(), liveSessions(pids), ollamaState(), externalIp(), githubActivity(), giteaActivity(), containerState(), fleetActivity(), hermesUsageActivity(), hermesHostsActivity(),
+    modelServerState(process.env.INFOMARCHY_MODEL_SERVERS || ""),
+    run(["hyprctl", "binds", "-j"], 600),
     grokBillingAllowed() ? refreshGrokBilling() : undefined,
     claudeRefreshAllowed() ? refreshClaudeAuthIfNeeded() : undefined,
   ]);
@@ -4758,6 +4861,8 @@ async function runCollector() {
       usageDays: heatDays.map(localDayKey),
       heatmap: { start: start7, days: heatDays, cells: heat.map(c => [c.n, c.p]) },
       github, gitea,
+      shortcutHint: shortcutHint(parseJsonBounded(binds, 50_000, 12)),
+      ...(modelServers.length ? { modelServers } : {}),
       fleet,
       ...(hermesHosts ? { hermesHosts } : {}),
       remoteRoster: readRemoteRoster(),
@@ -4772,7 +4877,11 @@ async function runCollector() {
     || (webCfg.listening !== false && (typeof webCfg.token === "string" || (Array.isArray(webCfg.tokens) && webCfg.tokens.length)))
   ));
   if (webListening) {
-    writePrivateStateFile(STATE_DIR, "web-snapshot.json", prepared.payload);
+    // Only the desktop receives peer IPs, even in the private web cache.
+    const watched = prepared.sanitized.ai?.modelServers;
+    for (const server of watched || []) if (server.peers) delete server.peers.addresses;
+    const webPayload = watched ? JSON.stringify(prepared.sanitized) : prepared.payload;
+    writePrivateStateFile(STATE_DIR, "web-snapshot.json", webPayload);
   }
   try {
     writePrivateStateFile(STATE_DIR, basename(PREV_FILE), JSON.stringify({

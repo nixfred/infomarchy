@@ -1401,7 +1401,12 @@ Item {
     }
 
     ColumnLayout {
-      anchors.fill: parent
+      // Keep the natural row heights on crowded desks. Scaling the finished
+      // layout avoids feeding a width change back into wrapping and height.
+      width: parent.width
+      height: Math.max(parent.height, implicitHeight)
+      scale: height > 0 ? Math.min(1, parent.height / height) : 1
+      transformOrigin: Item.Top
       // Same token as card-to-card and column-to-column. sm (4px at scale 1)
       // left the module strip a gap short of the rest of the desk (lg / view.gap, 8px).
       spacing: view.gap
@@ -1467,8 +1472,8 @@ Item {
           // enabled sections, SETTINGS and this chip fit on one line at 1280.
           Tag {
             visible: view.settings.moduleStrip !== "compact"
-            text: view.keyboardAvailable ? "SUPER+I HIDE DESK · SUPER+D / ESC CLOSE" : "SUPER+I HIDE DESK · SUPER+D SHOW OVER WINDOWS"
-            tone: view.textFaint
+            text: view.ai.shortcutHint ? "SET UP SHORTCUTS · SEE README" : view.keyboardAvailable ? "SUPER+I HIDE DESK · SUPER+D / ESC CLOSE" : "SUPER+I HIDE DESK · SUPER+D SHOW OVER WINDOWS"
+            tone: view.ai.shortcutHint ? view.desk.yellow : view.textFaint
           }
           // Keyboard shortcuts only reach the overlay (the wallpaper layer has no keyboard focus).
           Tag {
@@ -2183,7 +2188,7 @@ Item {
               clip: true
               enabled: view.keyboardAvailable
               onTextChanged: view.promptSearch = text
-              PlainText { visible: !parent.text && !parent.activeFocus; text: view.keyboardAvailable ? "search prompt, project, or provider…" : "search in the overlay · SUPER+D"; color: view.textFaint; font: parent.font }
+              PlainText { visible: !parent.text && !parent.activeFocus; text: view.keyboardAvailable ? "search prompt, project, or provider…" : view.ai.shortcutHint ? "search in the overlay" : "search in the overlay · SUPER+D"; color: view.textFaint; font: parent.font }
             }
             PlainText {
               id: clearSearch
@@ -2580,6 +2585,7 @@ Item {
           draggable: true
           title: "LOCAL AI"
           readonly property var ol: (view.ai.providers || {}).ollama || ({})
+          readonly property var servers: view.ai.modelServers || []
           readonly property var availableModels: ol && Array.isArray(ol.models) ? ol.models : []
           readonly property var selectedModel: modelObject(view.settings.selectedOllamaModel)
           property string pendingLargeModel: ""
@@ -2664,13 +2670,44 @@ Item {
           }
           onOlChanged: ensureSelection()
           Component.onCompleted: ensureSelection()
-          hint: ol.up ? "ollama up · " + (ol.modelCount || 0) + " models" + (!view.privacyMode && view.settings.ollamaHost ? " · " + String(view.settings.ollamaHost).replace(/^https?:\/\//, "") : "") : "ollama down"
+          hint: ol.up ? "ollama up · " + (ol.modelCount || 0) + " models" + (!view.privacyMode && view.settings.ollamaHost ? " · " + String(view.settings.ollamaHost).replace(/^https?:\/\//, "") : "") : servers.length ? "model servers" : "ollama down"
           ColumnLayout {
             id: localAiColumn
             // Anchors, not a width binding: the rows must be handed exactly the
             // card's inner width so their fill items shrink instead of overflowing.
             anchors { left: parent.left; right: parent.right }
             spacing: Style.spacing.sm
+            ListView {
+              id: serverList
+              Layout.fillWidth: true
+              readonly property int rowHeight: serverFont.height * 2 + Style.spacing.xs
+              Layout.preferredHeight: Math.min(2, count) * rowHeight
+              visible: count > 0
+              clip: true
+              model: localAiCard.servers
+              TextMetrics { id: serverFont; text: "Ag"; font.family: view.mono; font.pixelSize: Style.font.caption }
+              delegate: Column {
+                id: serverRow
+                required property var modelData
+                required property int index
+                readonly property var peers: modelData.peers
+                width: serverList.width
+                height: serverList.rowHeight
+                PlainText {
+                  width: parent.width; elide: Text.ElideRight; font: serverFont.font
+                  color: serverRow.modelData.up ? view.desk.green : view.desk.yellow
+                  text: (view.privacyMode ? "Server " + (serverRow.index + 1) : serverRow.modelData.label)
+                      + (serverRow.modelData.up ? " · UP" : " · API unavailable")
+                      + (!view.privacyMode && serverRow.modelData.models.length ? " · " + serverRow.modelData.models.join(", ") : "")
+                }
+                PlainText {
+                  width: parent.width; elide: Text.ElideRight; font: serverFont.font; color: view.textDim
+                  text: !serverRow.peers ? "Peers unavailable" : serverRow.peers.count + (serverRow.peers.count === 1 ? " peer · " : " peers · ")
+                      + serverRow.peers.connections + (serverRow.peers.connections === 1 ? " connection" : " connections")
+                      + (!view.privacyMode && serverRow.peers.count ? " · " + serverRow.peers.addresses.join(", ") : "")
+                }
+              }
+            }
             Repeater {
               model: ((view.ai.providers || {}).ollama || {}).loaded || []
               delegate: RowLayout {
@@ -2691,7 +2728,7 @@ Item {
                 }
               }
             }
-            PlainText { visible: !((((view.ai.providers || {}).ollama || {}).loaded || []).length); text: "no model loaded"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
+            PlainText { visible: !localAiCard.servers.length && !(localAiCard.ol.loaded || []).length; text: "no model loaded"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
             // Same columns as a loaded row: indicator · name · meta · action. The
             // selector arrows sit beside LOAD so every action shares one right edge.
             RowLayout {
@@ -3260,7 +3297,9 @@ Item {
           PlainText {
             Layout.fillWidth: true
             elide: Text.ElideRight
-            text: (view.keyboardAvailable ? "SUPER+I hide desk  ·  SUPER+D / ESC close" : "SUPER+I hide desk  ·  SUPER+D show desktop") + "  ·  SUPER+SHIFT+I privacy ×3 off  ·  right-click a card to inspect"
+            text: view.ai.shortcutHint
+                ? (width < 400 ? "Missing shortcuts · See README" : view.ai.shortcutHint)
+                : (view.keyboardAvailable ? "SUPER+I hide desk  ·  SUPER+D / ESC close" : "SUPER+I hide desk  ·  SUPER+D show desktop") + "  ·  SUPER+SHIFT+I privacy ×3 off  ·  right-click a card to inspect"
             color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption
           }
           PlainText {
