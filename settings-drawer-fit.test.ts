@@ -74,6 +74,7 @@ QtObject {
 import QtQuick.Layouts
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 ShellRoot {
   InfoSettings { id: settingsObj }
   Window {

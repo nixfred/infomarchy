@@ -180,6 +180,10 @@ Any meter goes **red** when it's genuinely in trouble (RAM > 90%, disk > 90%, CP
 
 The three right-column cards—Usage, Local AI, and Machine—also have draggable headers. Drag one far enough up or down to swap it with its neighbor; the card snaps into place and the order persists across overlay and shell restarts. Every section can still be removed and restored from the module strip.
 
+In **Settings**, use **A−** and **A+** to change dashboard text from 80% to 150% in 10-point steps. **Transparency** adjusts card backgrounds from opaque (0%) to clear (100%). Turn **Bright** on for higher contrast on secondary labels. **Reset Display** restores 100% text, 38% transparency and normal contrast without changing your sections or access settings.
+
+These choices are saved for the desktop and overlay. Crowded dashboards still scale to fit. The settings controls, system fonts and web viewer keep their own sizing.
+
 ### ⌨️ Two surfaces, one dashboard
 
 The wallpaper is interactive wherever no window covers it (double-click or right-click the empty desk opens Omarchy's wallpaper switcher, as stock does). After [configuring the shortcuts](#configure-keyboard-shortcuts), press **`SUPER + I`** to hide the wallpaper dashboard and see the clean desktop; press it again to restore the cards. When you're buried in terminals, **`SUPER + D`** shows the desktop on top of everything — the wallpaper exactly as the desk paints it, with the dashboard when SUPER+I has it visible and the plain photo when it doesn't; `Esc` or a click on the backdrop dismisses it.

@@ -1142,7 +1142,7 @@ describe("quiet sessions group into one card per provider", () => {
     const caret = view.slice(view.indexOf("id: providerToggle"), view.indexOf("id: groupToggle"));
     expect(caret).toContain("visible: providerToggle.toggles");
     expect(caret).toContain("color: groupToggle.containsMouse ? sc.tone : view.textFaint");
-    expect(caret).toContain("font.pixelSize: Style.font.caption");
+    expect(caret).toContain("font.pixelSize: view.deskFont.caption");
     // The card's own MouseArea is declared after this column, so without the
     // lift it sits on top and swallows every click inside the card.
     const cardStart = view.lastIndexOf("delegate: Rectangle {\n                id: sc");
@@ -1330,7 +1330,7 @@ describe("external roster presentation", () => {
       const dense = evaluate(expr(/readonly property bool dense: (.+)/), v);
       const targetColumns = evaluate(view.match(/readonly property int targetColumns: ([\s\S]*?)\n            \/\//)![1], v, { dense });
       const minimumCardWidth = evaluate(expr(/minimumCardWidth: (.+)/), v, { dense });
-      const width = evaluate(expr(/Layout.maximumWidth: (rightColumn\.visible \? [^\n]+)/), { ...v, rightColumnWidth }, { rightColumn: { visible: true } });
+      const width = evaluate(expr(/Layout.maximumWidth: (rightColumn\.visible \? [^\n]+)/), { ...v, rightColumnWidth }, { rightColumn: { visible: true }, deskLayout: { width: v.width - 4 * v.gap } });
       const fittedCardWidth = evaluate(expr(/fittedCardWidth: (.+)/), v, { width, spacing: 12, targetColumns });
       const recent = left.slice(left.indexOf("// ---- recent prompts"));
       return { targetColumns, minimumCardWidth, fittedCardWidth,
@@ -1647,7 +1647,7 @@ describe("E4-10: right-column drag reordering skips unconfigured cards and hides
   test("rightColumn hides when optional cards have no hosts and leftColumn widens", () => {
     expect(view).toContain('(view.sectionEnabled("fleet") && view.fleet.length > 0) || (view.sectionEnabled("hermesHosts") && view.hermesHosts.length > 0)');
     const maxExpr = view.match(/Layout\.maximumWidth: (rightColumn\.visible \? [^\n]+)/)![1];
-    const evalMax = (visible: boolean) => Function("view", "rightColumn", `return ${maxExpr}`)({ width: 1920, rightColumnWidth: 500, gap: 10 }, { visible });
+    const evalMax = (visible: boolean) => Function("view", "rightColumn", "deskLayout", `return ${maxExpr}`)({ width: 1920, rightColumnWidth: 500, gap: 10 }, { visible }, { width: 1920 - 40 });
     expect(evalMax(true)).toBe(1920 - 500 - 50);
     expect(evalMax(false)).toBe(1920 - 40);
   });

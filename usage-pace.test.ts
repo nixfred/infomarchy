@@ -141,6 +141,7 @@ Item {
   id: view
   width: 400; height: 200
   property color textDim: "#999999"
+  readonly property var deskFont: Style.font
   property string mono: "monospace"
   property var desk: ({ themeForeground: Qt.color("#ffffff") })
   component PlainText: Text {}

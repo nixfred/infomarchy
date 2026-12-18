@@ -60,6 +60,30 @@ Item {
   // explicitly asked to group keeps its group card, since asking to group it is
   // asking to keep seeing it.
   property bool hideQuietSessions: true
+  property int deskFontPercent: 100
+  property int cardTransparency: 38
+  property bool brightText: false
+
+  function stepFont(delta) {
+    var next = Math.max(80, Math.min(150, deskFontPercent + delta))
+    if (next === deskFontPercent) return
+    deskFontPercent = next
+    persist({ deskFontPercent: next })
+  }
+  function setCardTransparency(percent) {
+    cardTransparency = Math.round(Math.max(0, Math.min(100, percent)))
+    persist({ cardTransparency: cardTransparency })
+  }
+  function toggleBrightText() {
+    brightText = !brightText
+    persist({ brightText: brightText })
+  }
+  function resetDisplay() {
+    deskFontPercent = 100
+    cardTransparency = 38
+    brightText = false
+    persist({ deskFontPercent: deskFontPercent, cardTransparency: cardTransparency, brightText: brightText })
+  }
   // How the SESSIONS card orders its cards. "recent" is newest first, which
   // is what the desk has always done. "terminal" keeps every card but puts
   // the ones you can actually click first, and the supervisor-run workers
@@ -156,6 +180,9 @@ Item {
       hideQuietSessions = !parsed || parsed.hideQuietSessions !== false
       sessionSort = parsed && sessionSorts.indexOf(String(parsed.sessionSort)) >= 0 ? String(parsed.sessionSort) : "recent"
       moduleStrip = parsed && moduleStrips.indexOf(String(parsed.moduleStrip)) >= 0 ? String(parsed.moduleStrip) : "always"
+      deskFontPercent = parsed && Number.isInteger(parsed.deskFontPercent) && parsed.deskFontPercent >= 80 && parsed.deskFontPercent <= 150 ? parsed.deskFontPercent : 100
+      cardTransparency = parsed && Number.isInteger(parsed.cardTransparency) && parsed.cardTransparency >= 0 && parsed.cardTransparency <= 100 ? parsed.cardTransparency : 38
+      brightText = !!(parsed && parsed.brightText === true)
       deskWorkspace = parsed && Number.isInteger(parsed.deskWorkspace) ? Math.max(0, Math.min(maxWorkspace, parsed.deskWorkspace)) : 0
       wallpaperPassthrough = !!(parsed && parsed.wallpaperPassthrough === true)
       quietHoursEnabled = !!(parsed && parsed.quietHoursEnabled === true)
@@ -198,6 +225,9 @@ Item {
       hideQuietSessions = true
       sessionSort = "recent"
       moduleStrip = "always"
+      deskFontPercent = 100
+      cardTransparency = 38
+      brightText = false
       deskWorkspace = 0
       wallpaperPassthrough = false
       quietHoursEnabled = false

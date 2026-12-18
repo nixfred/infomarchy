@@ -28,8 +28,8 @@ Item {
   readonly property real gapSmall: Style.spacing.sm
   readonly property real gapLarge: Style.spacing.lg
   readonly property real gapTiny: Style.spacing.xs
-  readonly property real captionSize: Style.font.caption
-  readonly property real bodySize: Style.font.body
+  property real captionSize: Style.font.caption
+  property real bodySize: Style.font.body
   implicitHeight: content.implicitHeight
 
   function refresh() {

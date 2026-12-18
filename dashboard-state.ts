@@ -7,7 +7,7 @@ import { parseJsonBounded, readRegularFileLimited, writePrivateStateFile } from 
 import { withStateLock } from "./state-lock";
 
 const MAPS = ["sections", "webSections", "attentionMuted", "pinnedPrompts", "seenChanges", "notificationEvents", "notificationProviders", "sessionGroups"];
-const BOOLS = ["notificationsEnabled", "quietHoursEnabled", "dashboardVisible", "privacyMode", "webEnabled", "hideQuietSessions", "wallpaperPassthrough"];
+const BOOLS = ["notificationsEnabled", "quietHoursEnabled", "dashboardVisible", "privacyMode", "webEnabled", "hideQuietSessions", "wallpaperPassthrough", "brightText"];
 const STRINGS = ["selectedOllamaModel", "ollamaHost"];
 const ORDERS = ["rightOrder", "opsOrder", "webNarrowOrder"];
 const BAD_KEYS = ["__proto__", "prototype", "constructor", "toJSON", "toString", "valueOf"];
@@ -40,6 +40,8 @@ function validPatch(patch: any): boolean {
     if (key === "quietStartHour" || key === "quietEndHour") return Number.isInteger(value) && value >= 0 && value <= 23;
     if (key === "sessionQuietMinutes") return Number.isInteger(value) && value >= 0 && value <= 10080;
     if (key === "deskWorkspace") return Number.isInteger(value) && value >= 0 && value <= 999;
+    if (key === "deskFontPercent") return Number.isInteger(value) && value >= 80 && value <= 150;
+    if (key === "cardTransparency") return Number.isInteger(value) && value >= 0 && value <= 100;
     return false;
   });
 }

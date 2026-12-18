@@ -147,6 +147,10 @@ for (const failWrite of [false, true]) test.skipIf(!existsSync("/usr/bin/quicksh
             a.setWebEnabled(false)
             a.setWebAccessMode("tailscale")
             a.setSection("recent", false)
+            a.stepFont(10)
+            a.stepFont(10)
+            a.setCardTransparency(27)
+            a.toggleBrightText()
             b.setSection("usage", false)
             b.setWebSection("machine", false)
             b.setNotificationsEnabled(false)
@@ -181,6 +185,7 @@ for (const failWrite of [false, true]) test.skipIf(!existsSync("/usr/bin/quicksh
     expect(saved.webEnabled).toBe(false);
     expect(saved.webAccessMode).toBe("tailscale");
     expect(saved.sections).toEqual({ recent: false, usage: false });
+    expect(saved).toMatchObject({ deskFontPercent: 120, cardTransparency: 27, brightText: true });
     expect(saved.webSections).toEqual({ machine: false });
     expect(saved.notificationsEnabled).toBe(false);
     expect(saved.ollamaHost).toBe("http://127.0.0.1:11435");
@@ -199,6 +204,18 @@ test("master's quiet-session and workspace settings save through the field patch
   expect(saved.deskWorkspace).toBe(999);
 });
 
+test("display controls respect bounds and preserve unrelated settings", () => {
+  const dir = mkdtempSync(join(root, "display-"));
+  expect(patchDashboard(dir, { privacyMode: true, deskFontPercent: 80, cardTransparency: 0 })).toBe(true);
+  expect(patchDashboard(dir, { deskFontPercent: 150, cardTransparency: 100, brightText: true })).toBe(true);
+  for (const patch of [{ deskFontPercent: 79 }, { deskFontPercent: 151 }, { deskFontPercent: "90" },
+    { cardTransparency: -1 }, { cardTransparency: 101 }, { cardTransparency: 3.5 }, { brightText: 1 }])
+    expect(patchDashboard(dir, patch)).toBe(false);
+  expect(JSON.parse(readFileSync(join(dir, "dashboard.json"), "utf8"))).toEqual({
+    version: 4, privacyMode: true, deskFontPercent: 150, cardTransparency: 100, brightText: true,
+  });
+});
+
 test("every setting InfoSettings loads is one the patch writer accepts, and no call site persists nothing", () => {
   const settings = readFileSync(join(import.meta.dir, "InfoSettings.qml"), "utf8");
   expect(settings).not.toMatch(/\bpersist\(\s*\)/);
@@ -209,6 +226,7 @@ test("every setting InfoSettings loads is one the patch writer accepts, and no c
     pinnedPrompts: { "claude:s:1": true }, seenChanges: { "/repo": "abc" }, notificationEvents: { "claude:1": Date.now() },
     notificationProviders: { claude: true }, sessionGroups: { "grok-bot": true },
     notificationsEnabled: true, quietHoursEnabled: true, dashboardVisible: true, privacyMode: true, webEnabled: false,
+    deskFontPercent: 120, cardTransparency: 27, brightText: true,
     hideQuietSessions: true, wallpaperPassthrough: true, selectedOllamaModel: "m", ollamaHost: "http://127.0.0.1:11434",
     rightOrder: ["usage"], opsOrder: ["changes"], webNarrowOrder: ["sessions"], quietStartHour: 22, quietEndHour: 7,
     sessionQuietMinutes: 60, deskWorkspace: 5, webAccessMode: "manual", sessionSort: "terminal", moduleStrip: "compact",

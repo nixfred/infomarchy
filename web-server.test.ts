@@ -148,8 +148,9 @@ describe("web mode rendering", () => {
     expect(body).not.toContain("MEDIA CONTROLS");
     expect(body).toContain("grid-template-columns:minmax(0,1fr) minmax(300px,28%)");
     expect(body).not.toContain("backdrop-filter");
-    const deskFill = readFileSync(join(import.meta.dir, "InfoView.qml"), "utf8").match(/cardBg:\s*Util\.alpha\(view\.desk\.themeBackground,\s*([0-9.]+)\)/)?.[1];
-    expect(deskFill).toBeTruthy();
+    const transparency = readFileSync(join(import.meta.dir, "InfoSettings.qml"), "utf8").match(/property int cardTransparency: (\d+)/)?.[1];
+    expect(transparency).toBe("38");
+    const deskFill = 1 - Number(transparency) / 100;
     expect(body).toMatch(new RegExp(`--card:rgba\\(\\d+,\\d+,\\d+,${deskFill}\\)`));
     expect(body).toContain("object-position:center");
     expect(body).toContain("object-fit:cover");

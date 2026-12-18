@@ -419,6 +419,8 @@ Item {
   function geometryReport(): string {
     return JSON.stringify({
       view: width, gap: gap, pad: pad, fontScale: Style.fontScale,
+      deskFontPercent: settings.deskFontPercent, cardTransparency: settings.cardTransparency,
+      brightText: settings.brightText, captionPixels: deskFont.caption,
       rightColumnWidth: rightColumnWidth, rightColumn: rightColumn.width, rightColumnX: rightColumn.x,
       leftColumn: leftColumn.width,
       heatmaps: { columns: heatmapGrid.columns, width: heatmapGrid.width,
@@ -433,10 +435,17 @@ Item {
     })
   }
   readonly property int radius: Math.max(Style.cornerRadius, 0)
-  readonly property color cardBg: Util.alpha(view.desk.themeBackground, 0.62)
+  readonly property real deskScale: settings.deskFontPercent / 100
+  readonly property var deskFont: ({
+    caption: Math.round(Style.font.caption * deskScale),
+    bodySmall: Math.round(Style.font.bodySmall * deskScale),
+    body: Math.round(Style.font.body * deskScale),
+    subtitle: Math.round(Style.font.subtitle * deskScale)
+  })
+  readonly property color cardBg: Util.alpha(view.desk.themeBackground, 1 - transparencySlider.percent / 100)
   readonly property color cardBorder: Util.alpha(view.desk.themeForeground, 0.14)
-  readonly property color textDim: Util.alpha(view.desk.themeForeground, 0.62)
-  readonly property color textFaint: Util.alpha(view.desk.themeForeground, 0.38)
+  readonly property color textDim: Util.alpha(view.desk.themeForeground, settings.brightText ? 1 : 0.62)
+  readonly property color textFaint: Util.alpha(view.desk.themeForeground, settings.brightText ? 1 : 0.38)
   readonly property string mono: Style.resolvedFontFamily
 
   component PlainText: Text { textFormat: Text.PlainText }
@@ -953,13 +962,13 @@ Item {
         RowLayout {
           id: cardHeaderRow
           anchors.fill: parent
-          PlainText { visible: card.draggable; text: "⋮⋮"; color: card.dragging ? view.desk.cyan : view.textFaint; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
-          PlainText { text: card.title; color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; font.letterSpacing: 1.5; font.bold: true }
+          PlainText { visible: card.draggable; text: "⋮⋮"; color: card.dragging ? view.desk.cyan : view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall }
+          PlainText { text: card.title; color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption; font.letterSpacing: 1.5; font.bold: true }
           Item { Layout.fillWidth: true }
           // A non-fill item is never shrunk below its preferred width by the
           // layout, so a long hint would run past a half-width card; fill and
           // cap at the natural width instead, and elide when there is no room.
-          PlainText { text: card.hint; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight; horizontalAlignment: Text.AlignRight; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: implicitWidth }
+          PlainText { text: card.hint; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight; horizontalAlignment: Text.AlignRight; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: implicitWidth }
         }
         MouseArea {
           anchors.fill: parent
@@ -1066,7 +1075,8 @@ Item {
     Canvas {
       id: heat
       width: parent.width
-      height: Math.round(7 * 13 * Style.fontScale)
+      height: 7 * Math.max(Math.round(13 * Style.fontScale), view.deskFont.caption + 2)
+      Connections { target: view; function onDeskFontChanged() { heat.requestPaint() } function onTextFaintChanged() { heat.requestPaint() } }
       property int hoverIdx: -1
       Connections { target: panel; function onCellsChanged() { heat.requestPaint() } function onSelectedCellChanged() { heat.requestPaint() } function onSelectedKindChanged() { heat.requestPaint() } }
       Connections { target: view.desk; function onGreenChanged() { heat.requestPaint() } function onThemeForegroundChanged() { heat.requestPaint() } }
@@ -1077,7 +1087,7 @@ Item {
         var cells = panel.cells
         var maxN = 1
         for (var i = 0; i < cells.length; i++) { var count = panel.cellCount(cells[i] || [0, {}]); if (count > maxN) maxN = count }
-        ctx.font = Style.font.caption + "px \"" + view.mono + "\""
+        ctx.font = view.deskFont.caption + "px \"" + view.mono + "\""
         ctx.textBaseline = "middle"
         var dayNames = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
         for (var d = 0; d < 7; d++) {
@@ -1144,7 +1154,7 @@ Item {
         anchors.centerIn: parent
         visible: !panel.hasData && panel.emptyText !== ""
         text: panel.emptyText
-        color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption
+        color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption
       }
       Rectangle {
         id: heatTooltip
@@ -1166,7 +1176,7 @@ Item {
           text: panel.cellLabel(heat.hoverIdx)
           color: view.desk.themeForeground
           font.family: view.mono
-          font.pixelSize: Style.font.caption
+          font.pixelSize: view.deskFont.caption
           elide: Text.ElideRight
         }
       }
@@ -1199,7 +1209,7 @@ Item {
               anchors.centerIn: parent
               spacing: Style.spacing.xs
               Rectangle { width: 8; height: 8; radius: 2; color: kindChip.tone }
-              PlainText { text: panel.labelFor(kindChip.modelData); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+              PlainText { text: panel.labelFor(kindChip.modelData); color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption }
             }
             MouseArea {
               anchors.fill: parent
@@ -1222,7 +1232,7 @@ Item {
           if (panel.pinnedBreakdown && panel.selectedCell >= 0) return "pinned · " + panel.cellLabel(panel.selectedCell) + (panel.selectedKind ? " · " + panel.labelFor(panel.selectedKind) : "") + " · clear"
           return "filtered · " + panel.filterLabel + " · clear"
         }
-        color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption
+        color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption
         MouseArea {
           anchors.fill: parent
           enabled: view.interactive && panel.filterActive && heat.hoverIdx < 0
@@ -1245,9 +1255,9 @@ Item {
     RowLayout {
       id: mrow
       width: parent.width
-      PlainText { text: label; color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.bodySmall; elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: Math.round(parent.width * 0.55) }
+      PlainText { text: label; color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: Math.round(parent.width * 0.55) }
       Item { Layout.fillWidth: true; Layout.minimumWidth: Style.spacing.sm }
-      PlainText { text: value; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; elide: Text.ElideRight; horizontalAlignment: Text.AlignRight; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: Math.round(parent.width * 0.7) }
+      PlainText { text: value; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; elide: Text.ElideRight; horizontalAlignment: Text.AlignRight; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: Math.round(parent.width * 0.7) }
     }
     Rectangle {
       id: bar
@@ -1332,9 +1342,9 @@ Item {
       id: linkRow
       anchors { fill: parent; leftMargin: Style.spacing.md; rightMargin: Style.spacing.md; topMargin: Style.spacing.sm; bottomMargin: Style.spacing.sm }
       spacing: Style.spacing.md
-      PlainText { text: aboutLink.label; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true; Layout.preferredWidth: Math.round(90 * Style.fontScale) }
-      PlainText { Layout.fillWidth: true; text: aboutLink.caption; color: view.desk.blue; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
-      PlainText { text: "↗"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+      PlainText { text: aboutLink.label; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption; font.bold: true; Layout.preferredWidth: Math.round(90 * Style.fontScale) }
+      PlainText { Layout.fillWidth: true; text: aboutLink.caption; color: view.desk.blue; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight }
+      PlainText { text: "↗"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption }
     }
     MouseArea {
       id: linkHover
@@ -1363,7 +1373,7 @@ Item {
       text: (parent.selected ? "● " : "○ ") + parent.section.label
       color: parent.selected ? view.textDim : view.textFaint
       font.family: view.mono
-      font.pixelSize: Style.font.caption
+      font.pixelSize: view.deskFont.caption
       font.bold: parent.selected
     }
     MouseArea {
@@ -1401,10 +1411,23 @@ Item {
     }
 
     ColumnLayout {
-      // Keep the natural row heights on crowded desks. Scaling the finished
-      // layout avoids feeding a width change back into wrapping and height.
-      width: parent.width
-      height: Math.max(parent.height, implicitHeight)
+      id: deskLayout
+      // The right stack has a fixed width, so its natural height is independent
+      // of the space available to sessions. Give that space back to the left
+      // column when fitting a tall stack, without feeding its wraps into width.
+      property real stackHeight: 0
+      Binding {
+        // Read the measurement after Qt finishes laying out the children.
+        target: deskLayout
+        property: "stackHeight"
+        delayed: true
+        value: view.deskScale > 1 && rightColumn.visible ? rightColumn.implicitHeight : 0
+      }
+      readonly property real expansion: parent.height > 0
+          ? Math.max(1, (stackHeight + (view.moduleStripShown ? 2 * Style.font.body : 0) + spacing) / parent.height) : 1
+      width: parent.width * expansion
+      anchors.horizontalCenter: parent.horizontalCenter
+      height: Math.max(parent.height * expansion, implicitHeight)
       scale: height > 0 ? Math.min(1, parent.height / height) : 1
       transformOrigin: Item.Top
       // Same token as card-to-card and column-to-column. sm (4px at scale 1)
@@ -1496,6 +1519,8 @@ Item {
         title: "APPS"
         hint: "Local development · fixed ports · shared across tasks"
         Apps {
+          captionSize: view.deskFont.caption
+          bodySize: view.deskFont.body
           privacyMode: view.privacyMode
           width: parent.width
           desk: view.desk
@@ -1515,7 +1540,7 @@ Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.preferredWidth: 3
-        Layout.maximumWidth: rightColumn.visible ? view.width - view.rightColumnWidth - view.gap * 5 : view.width - view.gap * 4
+        Layout.maximumWidth: rightColumn.visible ? deskLayout.width - view.rightColumnWidth - view.gap : deskLayout.width
         spacing: view.gap
 
         // ---- live sessions ----
@@ -1652,7 +1677,7 @@ Item {
                           color: sc.tone
                           font.family: view.mono
                           font.bold: true
-                          font.pixelSize: Style.font.body
+                          font.pixelSize: view.deskFont.body
                           font.underline: providerToggle.toggles && groupToggle.containsMouse
                         }
                         PlainText {
@@ -1663,7 +1688,7 @@ Item {
                           // pointer arrives, so a glance still reads as cards.
                           color: groupToggle.containsMouse ? sc.tone : view.textFaint
                           font.family: view.mono
-                          font.pixelSize: Style.font.caption
+                          font.pixelSize: view.deskFont.caption
                         }
                       }
                       MouseArea {
@@ -1715,10 +1740,10 @@ Item {
                       color: review ? view.desk.yellow : view.textFaint
                       font.family: view.mono
                       font.bold: review
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: view.deskFont.caption
                     }
                   }
-                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: sc.modelData.project || "/"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.subtitle; elide: Text.ElideMiddle }
+                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: sc.modelData.project || "/"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.subtitle; elide: Text.ElideMiddle }
                   PlainText {
                     id: topicLine
                     readonly property string shown: view.displayTopic(sc.modelData.topic)
@@ -1729,7 +1754,7 @@ Item {
                       : "↳ " + (view.displayTitle((sc.modelData.window || {}).title) || view.sessionFactLine(sc.modelData) || "no prompts recorded yet")
                     color: topicLine.shown ? sc.tone : view.textDim
                     font.family: view.mono
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: view.deskFont.bodySmall
                     font.bold: !!topicLine.shown
                     wrapMode: Text.Wrap
                     maximumLineCount: sessionFlow.dense ? 1 : 2
@@ -1758,7 +1783,7 @@ Item {
                         }
                         color: view.textDim
                         font.family: view.mono
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: view.deskFont.caption
                         elide: Text.ElideRight
                       }
                       MouseArea {
@@ -1786,14 +1811,14 @@ Item {
                     text: "+ " + (sc.members.length - sc.memberLimit) + " more"
                     color: view.textFaint
                     font.family: view.mono
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: view.deskFont.caption
                     elide: Text.ElideRight
                   }
-                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && (!!sc.modelData.cwd); text: view.displayPath(sc.modelData.cwd || ""); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideMiddle }
-                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && ((sc.modelData.hosts || []).length > 0); text: "hosted in " + view.sessionHostLabel(sc.modelData) + view.jumpHint(sc.modelData); color: sc.tone; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
-                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && (!!view.displayTopic(sc.modelData.topic) && !!(sc.modelData.window && sc.modelData.window.title)); text: view.displayTitle((sc.modelData.window || {}).title); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
-                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && (!!sc.modelData.git); text: sc.modelData.git ? ("git " + sc.modelData.git.branch + (sc.modelData.git.dirty ? " · " + sc.modelData.git.dirty + " changed" : " · clean") + (sc.modelData.git.ahead ? " · ↑" + sc.modelData.git.ahead : "") + (sc.modelData.git.behind ? " · ↓" + sc.modelData.git.behind : "") + (sc.modelData.git.conflicts ? " · " + sc.modelData.git.conflicts + " conflicts" : "")) : ""; color: sc.modelData.git && sc.modelData.git.conflicts ? view.desk.red : sc.modelData.git && sc.modelData.git.dirty ? view.desk.yellow : view.desk.green; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
-                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: "pid " + sc.modelData.pid + (sc.modelData.name ? " · " + sc.modelData.name : "") + (sc.modelData.window ? " · ws " + sc.modelData.window.workspace : " · no window") + " · " + view.sessionResourceLine(sc.modelData.resources, false); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
+                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && (!!sc.modelData.cwd); text: view.displayPath(sc.modelData.cwd || ""); color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideMiddle }
+                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && ((sc.modelData.hosts || []).length > 0); text: "hosted in " + view.sessionHostLabel(sc.modelData) + view.jumpHint(sc.modelData); color: sc.tone; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight }
+                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && (!!view.displayTopic(sc.modelData.topic) && !!(sc.modelData.window && sc.modelData.window.title)); text: view.displayTitle((sc.modelData.window || {}).title); color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight }
+                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: !sessionFlow.dense && (!!sc.modelData.git); text: sc.modelData.git ? ("git " + sc.modelData.git.branch + (sc.modelData.git.dirty ? " · " + sc.modelData.git.dirty + " changed" : " · clean") + (sc.modelData.git.ahead ? " · ↑" + sc.modelData.git.ahead : "") + (sc.modelData.git.behind ? " · ↓" + sc.modelData.git.behind : "") + (sc.modelData.git.conflicts ? " · " + sc.modelData.git.conflicts + " conflicts" : "")) : ""; color: sc.modelData.git && sc.modelData.git.conflicts ? view.desk.red : sc.modelData.git && sc.modelData.git.dirty ? view.desk.yellow : view.desk.green; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight }
+                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: "pid " + sc.modelData.pid + (sc.modelData.name ? " · " + sc.modelData.name : "") + (sc.modelData.window ? " · ws " + sc.modelData.window.workspace : " · no window") + " · " + view.sessionResourceLine(sc.modelData.resources, false); color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight }
                 }
                 MouseArea {
                   id: hover; anchors.fill: parent; hoverEnabled: true; enabled: view.interactive
@@ -1823,7 +1848,7 @@ Item {
                 : view.desk.error ? "collector error · " + view.desk.error
                 : "collecting…"
               color: view.desk.bunChecked && !view.desk.bunAvailable ? view.desk.red : view.textFaint
-              font.family: view.mono; font.pixelSize: Style.font.body
+              font.family: view.mono; font.pixelSize: view.deskFont.body
             }
           }
         }
@@ -1881,9 +1906,9 @@ Item {
                     RowLayout {
                       Layout.fillWidth: true
                       Rectangle { width: 7; height: 7; radius: 4; color: changeRow.unseen ? changeRow.tone : view.textFaint }
-                      PlainText { text: changeRow.modelData.project || view.displayPath(changeRow.key); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; font.bold: changeRow.unseen; Layout.preferredWidth: Math.round(120 * Style.fontScale); elide: Text.ElideMiddle }
-                      PlainText { Layout.fillWidth: true; text: view.changeSummary(changeRow.modelData); color: changeRow.unseen ? changeRow.tone : view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
-                      PlainText { text: changeRow.expanded ? "▴" : "▾"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                      PlainText { text: changeRow.modelData.project || view.displayPath(changeRow.key); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; font.bold: changeRow.unseen; Layout.preferredWidth: Math.round(120 * Style.fontScale); elide: Text.ElideMiddle }
+                      PlainText { Layout.fillWidth: true; text: view.changeSummary(changeRow.modelData); color: changeRow.unseen ? changeRow.tone : view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight }
+                      PlainText { text: changeRow.expanded ? "▴" : "▾"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption }
                     }
                     Flow {
                       Layout.fillWidth: true
@@ -1900,7 +1925,7 @@ Item {
                       }
                       Tag { visible: !!changeRow.modelData.cwd; text: "OPEN PROJECT"; tone: view.desk.green; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.openProjectAndNavigate(changeRow.modelData.cwd) } }
                     }
-                    PlainText { Layout.fillWidth: true; visible: changeRow.expanded && !!changeRow.change.commitSubject; text: (changeRow.change.headShort || "HEAD") + " · " + changeRow.change.commitSubject; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight }
+                    PlainText { Layout.fillWidth: true; visible: changeRow.expanded && !!changeRow.change.commitSubject; text: (changeRow.change.headShort || "HEAD") + " · " + changeRow.change.commitSubject; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight }
                   }
                   HoverHandler { id: changeHover; enabled: view.interactive; cursorShape: Qt.PointingHandCursor }
                   TapHandler {
@@ -1912,7 +1937,7 @@ Item {
                   }
                 }
               }
-              PlainText { visible: view.changeProjects.length === 0; text: "no active repositories"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
+              PlainText { visible: view.changeProjects.length === 0; text: "no active repositories"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall }
             }
           }
 
@@ -1974,10 +1999,10 @@ Item {
                     RowLayout {
                       Layout.fillWidth: true
                       Tag { text: attentionRow.modelData.attention === "blocked" ? "⚠ BLOCKED" : attentionRow.modelData.attention === "waiting" ? "? WAITING" : "✓ REVIEW"; tone: attentionRow.tone }
-                      PlainText { Layout.fillWidth: true; text: attentionRow.modelData.project; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; font.bold: true; elide: Text.ElideMiddle }
-                      PlainText { text: view.desk.ago(attentionRow.modelData.startedAt); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                      PlainText { Layout.fillWidth: true; text: attentionRow.modelData.project; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; font.bold: true; elide: Text.ElideMiddle }
+                      PlainText { text: view.desk.ago(attentionRow.modelData.startedAt); color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption }
                     }
-                    PlainText { Layout.fillWidth: true; text: attentionRow.modelData.attentionReason || "session needs attention"; color: attentionRow.tone; font.family: view.mono; font.pixelSize: Style.font.bodySmall; elide: Text.ElideRight }
+                    PlainText { Layout.fillWidth: true; text: attentionRow.modelData.attentionReason || "session needs attention"; color: attentionRow.tone; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; elide: Text.ElideRight }
                     Flow {
                       Layout.fillWidth: true
                       spacing: Style.spacing.xs
@@ -1998,7 +2023,7 @@ Item {
                   delegate: Tag { required property var modelData; text: "⚠ SHARED · " + modelData.project + " · " + modelData.agents.length + " agents"; tone: view.desk.yellow }
                 }
               }
-              PlainText { visible: view.visibleAttention.length === 0 && view.visibleCollisions.length === 0; text: "nothing waiting — all sessions can continue"; color: view.desk.green; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
+              PlainText { visible: view.visibleAttention.length === 0 && view.visibleCollisions.length === 0; text: "nothing waiting — all sessions can continue"; color: view.desk.green; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall }
             }
           }
 
@@ -2038,20 +2063,20 @@ Item {
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: Style.spacing.sm }
                     spacing: Style.spacing.sm
                     Tag { text: view.projectStatusLabel(projectRow.modelData); tone: projectRow.tone }
-                    PlainText { text: projectRow.modelData.project || view.displayPath(projectRow.key); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; font.bold: true; elide: Text.ElideMiddle; Layout.maximumWidth: Math.round(120 * Style.fontScale) }
+                    PlainText { text: projectRow.modelData.project || view.displayPath(projectRow.key); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; font.bold: true; elide: Text.ElideMiddle; Layout.maximumWidth: Math.round(120 * Style.fontScale) }
                     PlainText {
                       Layout.fillWidth: true
                       text: (projectRow.git.branch || "no branch") + (projectRow.git.dirty ? " · " + projectRow.git.dirty + " changed" : " · clean") + (projectRow.git.ahead ? " · ↑" + projectRow.git.ahead : "") + (projectRow.git.behind ? " · ↓" + projectRow.git.behind : "") + (projectRow.git.conflicts ? " · " + projectRow.git.conflicts + " conflicts" : "") + " · " + view.ciLabel(projectRow.modelData)
-                      color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight
+                      color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight
                     }
-                    PlainText { text: (projectRow.modelData.agents || []).length + " AI"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                    PlainText { text: (projectRow.modelData.agents || []).length + " AI"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption }
                     Tag { visible: view.desk.canOpenProject(projectRow.modelData.cwd); text: "OPEN"; tone: view.desk.green; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.openProjectAndNavigate(projectRow.modelData.cwd) } }
                   }
                   HoverHandler { id: projectHover; enabled: view.interactive; cursorShape: Qt.PointingHandCursor }
                   TapHandler { enabled: view.interactive; onTapped: view.projectFilter = view.projectFilter === projectRow.key ? "" : projectRow.key }
                 }
               }
-              PlainText { visible: view.projects.length === 0; text: "no active repositories"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
+              PlainText { visible: view.projects.length === 0; text: "no active repositories"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall }
             }
           }
         }
@@ -2176,7 +2201,7 @@ Item {
             color: Util.alpha(view.desk.themeForeground, promptSearchInput.activeFocus ? 0.10 : 0.045)
             border.color: Util.alpha(promptSearchInput.activeFocus ? view.desk.cyan : view.desk.themeForeground, promptSearchInput.activeFocus ? 0.65 : 0.14)
             border.width: 1
-            PlainText { anchors { left: parent.left; leftMargin: Style.spacing.md; verticalCenter: parent.verticalCenter } text: "⌕"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.body }
+            PlainText { anchors { left: parent.left; leftMargin: Style.spacing.md; verticalCenter: parent.verticalCenter } text: "⌕"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.body }
             TextInput {
               id: promptSearchInput
               anchors { left: parent.left; leftMargin: Style.spacing.xl * 2; right: clearSearch.left; rightMargin: Style.spacing.sm; verticalCenter: parent.verticalCenter }
@@ -2184,7 +2209,7 @@ Item {
               color: view.desk.themeForeground
               selectionColor: Util.alpha(view.desk.cyan, 0.45)
               font.family: view.mono
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: view.deskFont.bodySmall
               clip: true
               enabled: view.keyboardAvailable
               onTextChanged: view.promptSearch = text
@@ -2196,7 +2221,7 @@ Item {
               visible: view.promptSearch !== ""
               text: "×"
               color: view.textDim
-              font.family: view.mono; font.pixelSize: Style.font.body
+              font.family: view.mono; font.pixelSize: view.deskFont.body
               MouseArea { anchors.fill: parent; anchors.margins: -Style.spacing.sm; cursorShape: Qt.PointingHandCursor; onClicked: { promptSearchInput.text = ""; promptSearchInput.forceActiveFocus() } }
             }
           }
@@ -2253,16 +2278,16 @@ Item {
                   rightMargin: Style.spacing.sm
                 }
                 spacing: Style.spacing.md
-                PlainText { text: (ri.pinned ? "★" : "") + view.desk.ago(ri.modelData.ts); color: ri.pinned ? ri.tone : view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; Layout.preferredWidth: Math.round(28 * Style.fontScale); horizontalAlignment: Text.AlignRight }
+                PlainText { text: (ri.pinned ? "★" : "") + view.desk.ago(ri.modelData.ts); color: ri.pinned ? ri.tone : view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption; Layout.preferredWidth: Math.round(28 * Style.fontScale); horizontalAlignment: Text.AlignRight }
                 Tag { text: view.desk.providerLabel(ri.modelData.provider); tone: view.desk.providerColor(ri.modelData.provider) }
-                PlainText { text: view.displayPath(ri.modelData.project || "").replace(/^.*\//, ""); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; Layout.preferredWidth: Math.round(110 * Style.fontScale); elide: Text.ElideLeft }
-                PlainText { Layout.fillWidth: true; text: view.displayPrompt(ri.modelData.text); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; elide: Text.ElideRight; maximumLineCount: 1 }
+                PlainText { text: view.displayPath(ri.modelData.project || "").replace(/^.*\//, ""); color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption; Layout.preferredWidth: Math.round(110 * Style.fontScale); elide: Text.ElideLeft }
+                PlainText { Layout.fillWidth: true; text: view.displayPrompt(ri.modelData.text); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; elide: Text.ElideRight; maximumLineCount: 1 }
                 PlainText {
                   visible: recentHover.hovered && (ri.navigable || ri.resumable)
                   text: ri.navigable ? "FOCUS" : "RESUME"
                   color: ri.tone
                   font.family: view.mono
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: view.deskFont.caption
                   font.bold: true
                 }
               }
@@ -2326,7 +2351,7 @@ Item {
             text: "no prompts in this filter"
             color: view.textFaint
             font.family: view.mono
-            font.pixelSize: Style.font.bodySmall
+            font.pixelSize: view.deskFont.bodySmall
           }
         }
       }
@@ -2399,6 +2424,7 @@ Item {
                 height: Math.round(62 * Style.fontScale)
                 readonly property var series: view.usageSeries
                 onSeriesChanged: requestPaint()
+                Connections { target: view; function onDeskFontChanged() { trendCanvas.requestPaint() } function onTextDimChanged() { trendCanvas.requestPaint() } }
                 onWidthChanged: requestPaint()
                 Connections { target: usageTrend; function onHoveredChanged() { trendCanvas.requestPaint() } }
                 Connections { target: view.desk; function onThemeForegroundChanged() { trendCanvas.requestPaint() } function onGreenChanged() { trendCanvas.requestPaint() } }
@@ -2410,7 +2436,7 @@ Item {
                   if (!n) return
                   var max = 1
                   for (var s = 0; s < list.length; s++) for (var i = 0; i < n; i++) max = Math.max(max, Number(list[s].points[i]) || 0)
-                  ctx.font = Style.font.caption + "px \"" + view.mono + "\""
+                  ctx.font = view.deskFont.caption + "px \"" + view.mono + "\""
                   ctx.textBaseline = "middle"
                   ctx.lineWidth = 1
                   var grid = Qt.rgba(view.textFaint.r, view.textFaint.g, view.textFaint.b, 0.35)
@@ -2456,7 +2482,7 @@ Item {
                 id: trendReadout
                 anchors { top: trendCanvas.bottom; topMargin: Style.spacing.xs; left: parent.left; right: parent.right }
                 elide: Text.ElideRight
-                font.family: view.mono; font.pixelSize: Style.font.caption
+                font.family: view.mono; font.pixelSize: view.deskFont.caption
                 color: usageTrend.hovered >= 0 ? view.desk.themeForeground : view.textFaint
                 text: {
                   var list = view.usageSeries, n = list.length ? list[0].points.length : 0
@@ -2497,16 +2523,16 @@ Item {
                   spacing: Style.spacing.xs
                   RowLayout {
                     Layout.fillWidth: true
-                    PlainText { text: up.u.name || up.modelData; color: up.tone; font.family: view.mono; font.bold: true; font.pixelSize: Style.font.body }
-                    PlainText { text: up.u.tierLabel || ""; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                    PlainText { text: up.u.name || up.modelData; color: up.tone; font.family: view.mono; font.bold: true; font.pixelSize: view.deskFont.body }
+                    PlainText { text: up.u.tierLabel || ""; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption }
                     Item { Layout.fillWidth: true }
-                    PlainText { text: "today " + (up.u.todayPrompts || 0) + "p" + (up.u.todaySessions ? " · " + up.u.todaySessions + " sess" : "") + (up.u.hasTokenData ? " · " + view.desk.tokens(up.u.todayTotalTokens) + " tok" + (up.u.value && up.u.value.today !== null && up.u.value.today !== undefined ? " · ≈" + view.usageMoney(up.u.value.today) : "") : ""); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption }
+                    PlainText { text: "today " + (up.u.todayPrompts || 0) + "p" + (up.u.todaySessions ? " · " + up.u.todaySessions + " sess" : "") + (up.u.hasTokenData ? " · " + view.desk.tokens(up.u.todayTotalTokens) + " tok" + (up.u.value && up.u.value.today !== null && up.u.value.today !== undefined ? " · ≈" + view.usageMoney(up.u.value.today) : "") : ""); color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption }
                   }
                   PlainText {
                     Layout.fillWidth: true
                     visible: !!up.u.authHelpText
                     text: up.u.authHelpText || ""
-                    color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption
+                    color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption
                     elide: Text.ElideRight
                   }
                   PlainText {
@@ -2524,7 +2550,7 @@ Item {
                       if (up.u.totalSessions) parts.push(up.u.totalSessions + " sessions")
                       return parts.join(" · ")
                     }
-                    color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption
+                    color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption
                   }
                   // Per-model breakdown. Anthropic gives Fable its own rate-limit
                   // window above; OpenAI and xAI publish no per-model window, so
@@ -2551,7 +2577,7 @@ Item {
                     Layout.fillWidth: true
                     visible: !!up.u.usageStatusText && !(up.u.limits || []).length
                     text: up.u.usageStatusText || ""
-                    color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption
+                    color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption
                     elide: Text.ElideRight
                   }
                   Repeater {
@@ -2570,7 +2596,7 @@ Item {
                 }
               }
             }
-            PlainText { visible: Object.keys(view.usage).length === 0; text: "no usage cache yet"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
+            PlainText { visible: Object.keys(view.usage).length === 0; text: "no usage cache yet"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall }
           }
         }
 
@@ -2685,7 +2711,7 @@ Item {
               visible: count > 0
               clip: true
               model: localAiCard.servers
-              TextMetrics { id: serverFont; text: "Ag"; font.family: view.mono; font.pixelSize: Style.font.caption }
+              TextMetrics { id: serverFont; text: "Ag"; font.family: view.mono; font.pixelSize: view.deskFont.caption }
               delegate: Column {
                 id: serverRow
                 required property var modelData
@@ -2716,8 +2742,8 @@ Item {
                 Layout.fillWidth: true
                 spacing: Style.spacing.sm
                 Rectangle { width: 8; height: 8; radius: 4; color: view.desk.green }
-                PlainText { text: modelData.name; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight }
-                PlainText { text: "vram " + view.desk.bytes(modelData.vram); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideLeft; horizontalAlignment: Text.AlignRight; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: localAiCard.metaWidth }
+                PlainText { text: modelData.name; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight }
+                PlainText { text: "vram " + view.desk.bytes(modelData.vram); color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideLeft; horizontalAlignment: Text.AlignRight; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: localAiCard.metaWidth }
                 // Reserve the selector's arrow slot so every action tag is one column.
                 Item { Layout.preferredWidth: localAiCard.arrowWidth * 2 + Style.spacing.xs; Layout.preferredHeight: 1 }
                 Tag {
@@ -2728,7 +2754,7 @@ Item {
                 }
               }
             }
-            PlainText { visible: !localAiCard.servers.length && !(localAiCard.ol.loaded || []).length; text: "no model loaded"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.bodySmall }
+            PlainText { visible: !localAiCard.servers.length && !(localAiCard.ol.loaded || []).length; text: "no model loaded"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall }
             // Same columns as a loaded row: indicator · name · meta · action. The
             // selector arrows sit beside LOAD so every action shares one right edge.
             RowLayout {
@@ -2737,10 +2763,10 @@ Item {
               Layout.fillWidth: true
               spacing: Style.spacing.sm
               Rectangle { width: 8; height: 8; radius: 4; color: "transparent"; border.width: 1; border.color: view.textFaint }
-              PlainText { text: localAiCard.selectedModel.name || "no installed model"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; font.bold: true; Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight }
+              PlainText { text: localAiCard.selectedModel.name || "no installed model"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; font.bold: true; Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight }
               PlainText {
                 text: [localAiCard.selectedModel.parameterSize || "", localAiCard.selectedModel.quantization || "", localAiCard.selectedModel.size ? view.desk.bytes(localAiCard.selectedModel.size) : ""].filter(Boolean).join(" · ")
-                color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideLeft
+                color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideLeft
                 horizontalAlignment: Text.AlignRight
                 Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: localAiCard.metaWidth
               }
@@ -2757,9 +2783,9 @@ Item {
                 MouseArea { anchors.fill: parent; enabled: view.interactive && !view.desk.ollamaBusy && !localAiCard.modelLoaded(localAiCard.selectedModel.name); cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor; onClicked: localAiCard.requestLoad() }
               }
             }
-            PlainText { Layout.fillWidth: true; visible: !!localAiCard.loadNotice; text: localAiCard.loadNotice; color: view.desk.yellow; font.family: view.mono; font.pixelSize: Style.font.caption; wrapMode: Text.Wrap }
-            PlainText { Layout.fillWidth: true; visible: !!view.desk.ollamaStatus; text: view.desk.ollamaStatus; color: view.desk.green; font.family: view.mono; font.pixelSize: Style.font.caption; wrapMode: Text.Wrap }
-            PlainText { Layout.fillWidth: true; visible: !!view.desk.ollamaError; text: view.desk.ollamaError; color: view.desk.red; font.family: view.mono; font.pixelSize: Style.font.caption; wrapMode: Text.Wrap }
+            PlainText { Layout.fillWidth: true; visible: !!localAiCard.loadNotice; text: localAiCard.loadNotice; color: view.desk.yellow; font.family: view.mono; font.pixelSize: view.deskFont.caption; wrapMode: Text.Wrap }
+            PlainText { Layout.fillWidth: true; visible: !!view.desk.ollamaStatus; text: view.desk.ollamaStatus; color: view.desk.green; font.family: view.mono; font.pixelSize: view.deskFont.caption; wrapMode: Text.Wrap }
+            PlainText { Layout.fillWidth: true; visible: !!view.desk.ollamaError; text: view.desk.ollamaError; color: view.desk.red; font.family: view.mono; font.pixelSize: view.deskFont.caption; wrapMode: Text.Wrap }
             Meter {
               id: gpuMeter
               visible: !!view.machine.gpu
@@ -2825,7 +2851,7 @@ Item {
                 Layout.fillWidth: true
                 spacing: Style.spacing.sm
                 Rectangle { width: 8; height: 8; radius: 4; color: fleetRow.modelData.ok ? view.desk.green : view.desk.red }
-                PlainText { text: fleetRow.modelData.label || fleetRow.modelData.host; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight }
+                PlainText { text: fleetRow.modelData.label || fleetRow.modelData.host; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight }
                 Flow {
                   Layout.fillWidth: false
                   spacing: Style.spacing.xs
@@ -2839,9 +2865,9 @@ Item {
                     }
                   }
                 }
-                PlainText { visible: fleetRow.modelData.ok && (fleetRow.modelData.providers || []).length === 0; text: "idle"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
-                PlainText { visible: !fleetRow.modelData.ok; text: "unreachable"; color: view.desk.red; font.family: view.mono; font.pixelSize: Style.font.caption }
-                PlainText { text: view.desk.ago(fleetRow.modelData.checkedAt); color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; horizontalAlignment: Text.AlignRight }
+                PlainText { visible: fleetRow.modelData.ok && (fleetRow.modelData.providers || []).length === 0; text: "idle"; color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption }
+                PlainText { visible: !fleetRow.modelData.ok; text: "unreachable"; color: view.desk.red; font.family: view.mono; font.pixelSize: view.deskFont.caption }
+                PlainText { text: view.desk.ago(fleetRow.modelData.checkedAt); color: view.textFaint; font.family: view.mono; font.pixelSize: view.deskFont.caption; horizontalAlignment: Text.AlignRight }
               }
               // ---- per-session rows, when the host could answer the richer
               // probe (fleet-sessions.ts). A host that could not simply has no
@@ -2864,7 +2890,7 @@ Item {
                     text: "└"
                     color: view.textFaint
                     font.family: view.mono
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: view.deskFont.caption
                   }
                   Rectangle {
                     width: 6; height: 6; radius: 3
@@ -2874,7 +2900,7 @@ Item {
                     text: fleetSession.modelData.project || view.desk.providerLabel(fleetSession.modelData.provider)
                     color: fleetSession.needsYou ? view.desk.themeForeground : view.textDim
                     font.family: view.mono
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: view.deskFont.caption
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
                     elide: Text.ElideRight
@@ -2889,14 +2915,14 @@ Item {
                     text: "working"
                     color: view.textFaint
                     font.family: view.mono
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: view.deskFont.caption
                   }
                   PlainText {
                     visible: !fleetSession.needsYou && !fleetSession.modelData.busy && fleetSession.modelData.stale
                     text: "idle"
                     color: view.textFaint
                     font.family: view.mono
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: view.deskFont.caption
                   }
                   HoverHandler { enabled: fleetSession.clickable; cursorShape: Qt.PointingHandCursor }
                   TapHandler {
@@ -2946,17 +2972,17 @@ Item {
                   Layout.fillWidth: true
                   spacing: Style.spacing.sm
                   Rectangle { width: 8; height: 8; radius: 4; color: hermesHost.tone }
-                  PlainText { text: hermesHost.modelData.label || hermesHost.modelData.host; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.bodySmall; Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight }
-                  PlainText { visible: hermesHost.unreachable; text: "unreachable"; color: view.desk.red; font.family: view.mono; font.pixelSize: Style.font.caption }
-                  PlainText { visible: hermesHost.unreadable; text: "no Hermes state"; color: view.desk.yellow; font.family: view.mono; font.pixelSize: Style.font.caption }
-                  PlainText { visible: !hermesHost.unreachable && !hermesHost.unreadable && !hermesHost.modelData.connected; text: hermesHost.modelData.gateway || "no gateway"; color: view.desk.red; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  PlainText { text: hermesHost.modelData.label || hermesHost.modelData.host; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: view.deskFont.bodySmall; Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight }
+                  PlainText { visible: hermesHost.unreachable; text: "unreachable"; color: view.desk.red; font.family: view.mono; font.pixelSize: view.deskFont.caption }
+                  PlainText { visible: hermesHost.unreadable; text: "no Hermes state"; color: view.desk.yellow; font.family: view.mono; font.pixelSize: view.deskFont.caption }
+                  PlainText { visible: !hermesHost.unreachable && !hermesHost.unreadable && !hermesHost.modelData.connected; text: hermesHost.modelData.gateway || "no gateway"; color: view.desk.red; font.family: view.mono; font.pixelSize: view.deskFont.caption }
                   Tag { visible: !hermesHost.unreachable && !hermesHost.unreadable && hermesHost.modelData.approvals > 0; text: hermesHost.modelData.approvals + (hermesHost.modelData.approvals === 1 ? " approval" : " approvals"); tone: view.desk.yellow }
                   PlainText {
                     // An unreachable host never shows its last good state, only
                     // how long ago it was last seen.
                     text: hermesHost.unreachable ? (hermesHost.modelData.lastSeenSec === null ? "never seen" : "seen " + view.hermesAge(hermesHost.modelData.lastSeenSec)) : view.hermesAge(hermesHost.modelData.ageSec)
                     color: hermesHost.modelData.level === "fresh" ? view.textFaint : hermesHost.tone
-                    font.family: view.mono; font.pixelSize: Style.font.caption; horizontalAlignment: Text.AlignRight
+                    font.family: view.mono; font.pixelSize: view.deskFont.caption; horizontalAlignment: Text.AlignRight
                   }
                 }
                 PlainText {
@@ -2964,7 +2990,7 @@ Item {
                   Layout.fillWidth: true; Layout.leftMargin: 16
                   text: hermesHost.modelData.working ? (view.privacyMode ? "working" : (hermesHost.modelData.task || hermesHost.modelData.activity || "working")) : "idle"
                   color: hermesHost.modelData.working ? view.textDim : view.textFaint
-                  font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight
+                  font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight
                 }
                 Repeater {
                   model: view.privacyMode || hermesHost.unreachable || hermesHost.unreadable ? [] : (hermesHost.modelData.approvalItems || []).slice(0, 3)
@@ -2972,7 +2998,7 @@ Item {
                     required property var modelData
                     Layout.fillWidth: true; Layout.leftMargin: 16
                     text: "• " + (modelData.kind ? modelData.kind + ": " : "") + modelData.summary
-                    color: view.desk.yellow; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideRight
+                    color: view.desk.yellow; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideRight
                   }
                 }
               }
@@ -3002,7 +3028,7 @@ Item {
               text: remoteRosterCard.roster.state === "unavailable" ? "roster unavailable" : ((remoteRosterCard.roster.counts || {}).busy || 0) + " busy · " + ((remoteRosterCard.roster.counts || {}).idle || 0) + " idle · " + ((remoteRosterCard.roster.counts || {}).offline || 0) + " offline"
               color: view.textDim
               font.family: view.mono
-              font.pixelSize: Style.font.caption
+              font.pixelSize: view.deskFont.caption
               elide: Text.ElideRight
             }
             Repeater {
@@ -3013,7 +3039,7 @@ Item {
                 text: modelData.attention + " · " + (modelData.name || modelData.id) + " · " + view.displayPrompt(modelData.lastLine)
                 color: modelData.attention === "blocked" ? view.desk.red : view.desk.providerColor("remote")
                 font.family: view.mono
-                font.pixelSize: Style.font.caption
+                font.pixelSize: view.deskFont.caption
                 elide: Text.ElideRight
               }
             }
@@ -3022,7 +3048,7 @@ Item {
               text: "+" + remoteRosterCard.remaining
               color: view.textFaint
               font.family: view.mono
-              font.pixelSize: Style.font.caption
+              font.pixelSize: view.deskFont.caption
             }
           }
           // The only action the card offers, and only when the operator has said
@@ -3081,18 +3107,18 @@ Item {
               Layout.columnSpan: 2
               Layout.fillWidth: true
               spacing: Style.spacing.md
-              PlainText { text: "WAN " + view.wanText(); color: view.privacyMode || !view.machine.externalIp ? view.textFaint : view.desk.cyan; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideMiddle }
-              PlainText { visible: !view.privacyMode && !!mc.net.addr; text: "LAN " + (mc.net.addr || ""); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption; elide: Text.ElideMiddle }
+              PlainText { text: "WAN " + view.wanText(); color: view.privacyMode || !view.machine.externalIp ? view.textFaint : view.desk.cyan; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideMiddle }
+              PlainText { visible: !view.privacyMode && !!mc.net.addr; text: "LAN " + (mc.net.addr || ""); color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption; elide: Text.ElideMiddle }
               Item { Layout.fillWidth: true }
             }
             RowLayout {
               Layout.columnSpan: 2
               Layout.fillWidth: true
               spacing: Style.spacing.md
-              PlainText { text: "↓" + view.desk.rate(mc.net.rxRate) + " ↑" + view.desk.rate(mc.net.txRate); color: view.desk.green; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }
-              PlainText { text: "⇄ " + (mc.ping.ok ? mc.ping.ms.toFixed(0) + " ms" : "timeout"); color: !mc.ping.ok ? view.desk.red : mc.ping.ms > 80 ? view.desk.yellow : view.desk.green; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }
+              PlainText { text: "↓" + view.desk.rate(mc.net.rxRate) + " ↑" + view.desk.rate(mc.net.txRate); color: view.desk.green; font.family: view.mono; font.pixelSize: view.deskFont.caption; font.bold: true }
+              PlainText { text: "⇄ " + (mc.ping.ok ? mc.ping.ms.toFixed(0) + " ms" : "timeout"); color: !mc.ping.ok ? view.desk.red : mc.ping.ms > 80 ? view.desk.yellow : view.desk.green; font.family: view.mono; font.pixelSize: view.deskFont.caption; font.bold: true }
               Item { Layout.fillWidth: true }
-              PlainText { visible: !!mc.bat; text: mc.bat ? "BAT " + mc.bat.pct + "% " + String(mc.bat.status || "").toLowerCase() : ""; color: mc.bat && mc.bat.pct < 20 && mc.bat.status !== "Charging" ? view.desk.red : view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption }
+              PlainText { visible: !!mc.bat; text: mc.bat ? "BAT " + mc.bat.pct + "% " + String(mc.bat.status || "").toLowerCase() : ""; color: mc.bat && mc.bat.pct < 20 && mc.bat.status !== "Charging" ? view.desk.red : view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption }
             }
           }
         }
@@ -3139,7 +3165,7 @@ Item {
               text: mediaCard.displayTitle
               color: view.desk.themeForeground
               font.family: view.mono
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: view.deskFont.bodySmall
               elide: Text.ElideRight
             }
             PlainText {
@@ -3149,7 +3175,7 @@ Item {
               text: mediaCard.displayByline
               color: view.textDim
               font.family: view.mono
-              font.pixelSize: Style.font.caption
+              font.pixelSize: view.deskFont.caption
               elide: Text.ElideRight
             }
             RowLayout {
@@ -3238,7 +3264,7 @@ Item {
                   text: modelData.label || modelData.name || ""
                   color: view.desk.themeForeground
                   font.family: view.mono
-                  font.pixelSize: Style.font.bodySmall
+                  font.pixelSize: view.deskFont.bodySmall
                   Layout.fillWidth: true
                   Layout.minimumWidth: 0
                   elide: Text.ElideRight
@@ -3247,7 +3273,7 @@ Item {
                   text: containerRow.thisBusy ? (view.desk.containerAction === "stop" ? "stopping" : "starting") : containersCard.rowMeta(modelData)
                   color: containerRow.thisBusy ? view.desk.yellow : view.textDim
                   font.family: view.mono
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: view.deskFont.caption
                   elide: Text.ElideLeft
                   horizontalAlignment: Text.AlignRight
                   Layout.fillWidth: true
@@ -3272,17 +3298,17 @@ Item {
               text: containersCard.pack.present ? "no containers" : "docker / podman not found"
               color: view.textFaint
               font.family: view.mono
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: view.deskFont.bodySmall
             }
             PlainText {
               visible: containersCard.items.length > containersCard.visibleLimit
               text: "+" + (containersCard.items.length - containersCard.visibleLimit) + " more"
               color: view.textFaint
               font.family: view.mono
-              font.pixelSize: Style.font.caption
+              font.pixelSize: view.deskFont.caption
             }
-            PlainText { Layout.fillWidth: true; visible: !!view.desk.containerStatus; text: view.desk.containerStatus; color: view.desk.green; font.family: view.mono; font.pixelSize: Style.font.caption; wrapMode: Text.Wrap }
-            PlainText { Layout.fillWidth: true; visible: !!view.desk.containerError; text: view.desk.containerError; color: view.desk.red; font.family: view.mono; font.pixelSize: Style.font.caption; wrapMode: Text.Wrap }
+            PlainText { Layout.fillWidth: true; visible: !!view.desk.containerStatus; text: view.desk.containerStatus; color: view.desk.green; font.family: view.mono; font.pixelSize: view.deskFont.caption; wrapMode: Text.Wrap }
+            PlainText { Layout.fillWidth: true; visible: !!view.desk.containerError; text: view.desk.containerError; color: view.desk.red; font.family: view.mono; font.pixelSize: view.deskFont.caption; wrapMode: Text.Wrap }
           }
         }
 
@@ -3300,14 +3326,14 @@ Item {
             text: view.ai.shortcutHint
                 ? (width < 400 ? "Missing shortcuts · See README" : view.ai.shortcutHint)
                 : (view.keyboardAvailable ? "SUPER+I hide desk  ·  SUPER+D / ESC close" : "SUPER+I hide desk  ·  SUPER+D show desktop") + "  ·  SUPER+SHIFT+I privacy ×3 off  ·  right-click a card to inspect"
-            color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption
+            color: view.textDim; font.family: view.mono; font.pixelSize: view.deskFont.caption
           }
           PlainText {
             id: versionLabel
             visible: !!view.desk.version
             text: "Infomarchy v" + view.desk.version + (view.interactive ? "  ·  ABOUT" : "")
             color: aboutHover.containsMouse ? view.desk.themeForeground : view.textFaint
-            font.family: view.mono; font.pixelSize: Style.font.caption
+            font.family: view.mono; font.pixelSize: view.deskFont.caption
             MouseArea {
               id: aboutHover
               anchors.fill: parent
@@ -3352,6 +3378,58 @@ Item {
         id: settingsHeader
         Layout.fillWidth: true
         PlainText { text: "SETTINGS"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.subtitle; font.bold: true }
+        Item { Layout.fillWidth: true }
+        Tag {
+          text: "A−"; tone: view.desk.themeForeground; opacity: enabled ? 1 : 0.4
+          enabled: view.settings.deskFontPercent > 80
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.settings.stepFont(-10) }
+        }
+        PlainText {
+          text: view.settings.deskFontPercent + "%"; color: view.desk.themeForeground
+          font.family: view.mono; font.pixelSize: Style.font.body; horizontalAlignment: Text.AlignHCenter
+          Layout.preferredWidth: Math.round(44 * Style.fontScale)
+        }
+        Tag {
+          text: "A+"; tone: view.desk.themeForeground; opacity: enabled ? 1 : 0.4
+          enabled: view.settings.deskFontPercent < 150
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.settings.stepFont(10) }
+        }
+        PlainText {
+          Layout.leftMargin: view.gap
+          text: "TRANSPARENCY " + transparencySlider.percent + "%"
+          color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption
+          Layout.preferredWidth: Math.round(124 * Style.fontScale)
+        }
+        MouseArea {
+          id: transparencySlider
+          Layout.preferredWidth: Math.round(140 * Style.fontScale)
+          Layout.preferredHeight: Math.round(24 * Style.fontScale)
+          cursorShape: Qt.PointingHandCursor
+          // Preview the fill locally. Only commit the final position on release.
+          readonly property int percent: pressed ? position(mouseX) : view.settings.cardTransparency
+          function position(x) { return Math.round(100 * Math.max(0, Math.min(1, x / Math.max(1, width)))) }
+          onReleased: function(mouse) { view.settings.setCardTransparency(position(mouse.x)) }
+          Rectangle {
+            width: parent.width; height: Style.spacing.sm; anchors.verticalCenter: parent.verticalCenter
+            color: Util.alpha(view.desk.themeForeground, 0.22); radius: height / 2
+            Rectangle { height: parent.height; width: parent.width * transparencySlider.percent / 100; color: Commons.Color.accent; radius: parent.radius }
+          }
+          Rectangle {
+            width: Style.font.body; height: width; radius: width / 2
+            anchors.verticalCenter: parent.verticalCenter
+            x: (parent.width - width) * transparencySlider.percent / 100
+            color: view.desk.themeForeground
+          }
+        }
+        Tag {
+          text: view.settings.brightText ? "BRIGHT ON" : "BRIGHT OFF"
+          tone: view.settings.brightText ? Commons.Color.accent : view.desk.themeForeground
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.settings.toggleBrightText() }
+        }
+        Tag {
+          text: "RESET DISPLAY"; tone: view.desk.themeForeground
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.settings.resetDisplay() }
+        }
         Item { Layout.fillWidth: true }
         Tag { text: "CLOSE"; tone: view.desk.themeForeground; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.settingsOpen = false } }
       }
