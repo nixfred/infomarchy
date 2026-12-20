@@ -4,6 +4,8 @@ All notable changes to Infomarchy. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+- Remote Herdr cards now open the desktop client for local clipboard images and text. Desktops without remote client support retain the SSH terminal jump.
+
 ## [1.7.0] - 2026-12-20
 
 - Fleet rows show memory and load on Linux and macOS without a remote plugin.

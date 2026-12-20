@@ -98,6 +98,47 @@ describe("a herdr session is reachable even when its client window is not", () =
   const collector = readFileSync(join(import.meta.dir, "collector.ts"), "utf8");
   const model = readFileSync(join(import.meta.dir, "InfoModel.qml"), "utf8");
 
+  test("remote clicks focus over SSH and keep clipboard access on the desktop", () => {
+    const source = model.match(/function focusSession\(session\)[\s\S]*?\n  \}/)![0];
+    const calls: string[][] = [];
+    const root = { remoteSource: true, sourceAlias: "dev.local", snap: { service: { failures: 0, success: Date.now() } } };
+    const focus = Function("root", "Quickshell", `return (${source})`)(root, { execDetached: (argv: string[]) => calls.push(argv) });
+    const host = { kind: "herdr", workspaceId: "wA", tabId: "wA:t2", paneId: "wA:p3" };
+    expect(focus({ hosts: [host] })).toBe(true);
+    expect(focus({ hosts: [{ ...host, paneId: "wB:p3" }] })).toBe(false);
+    expect(focus({ hosts: [{ ...host, tabId: "wA:t2;echo" }] })).toBe(false);
+    root.sourceAlias = "-oProxyCommand=bad";
+    expect(focus({ hosts: [host] })).toBe(false);
+    root.sourceAlias = "dev.local";
+    root.snap.service.failures++;
+    expect(focus({ hosts: [host] })).toBe(false);
+    expect(calls).toHaveLength(1);
+    const argv = calls[0];
+    expect(argv.slice(0, 5)).toEqual(["uwsm-app", "--", "xdg-terminal-exec", "sh", "-c"]);
+    const [launch, label, alias, jump, legacy] = argv.slice(5);
+    expect(alias).toBe("dev.local");
+    expect(jump).toEndWith('bun herdr-focus.ts "" wA wA:t2 wA:p3');
+    expect(legacy).toBe(jump + ' && cd "$HOME" && exec herdr');
+    expect(Bun.spawnSync(["sh", "-n", "-c", launch]).exitCode).toBe(0);
+
+    // Exercise the launcher without opening a terminal or contacting the network.
+    const run = (help: string, status: number) => {
+      const stubs = [
+        'herdr() { echo "$HELP"; }',
+        'ssh() { echo "focus $*"; return "$STATUS"; }',
+        'function exec { echo "attach $*"; exit 0; }',
+      ].join("\n");
+      const result = Bun.spawnSync(["bash", "--noprofile", "--norc", "-c", stubs + "\n" + launch, label, alias, jump, legacy],
+        { env: { HOME: "/nonexistent", PATH: "/usr/bin:/bin", HELP: help, STATUS: String(status) } });
+      return [result.exitCode, result.stdout.toString().trim()];
+    };
+    const ssh = "-oBatchMode=yes -oStrictHostKeyChecking=yes";
+    const focusLine = `focus ${ssh} -nT -- dev.local ${jump}`;
+    expect(run("--remote-keybindings", 0)).toEqual([0, focusLine + "\nattach herdr --remote dev.local --remote-keybindings server"]);
+    expect(run("--remote-keybindings", 7)).toEqual([7, focusLine]);
+    expect(run("old client", 0)).toEqual([0, `attach ssh ${ssh} -t -- dev.local ${legacy}`]);
+  });
+
   test("an unset client socket means the default socket, not 'no match'", () => {
     // Measured on gus: the agent's environment carried the explicit default
     // path while the herdr CLIENT processes carried no HERDR_SOCKET_PATH at

@@ -604,9 +604,21 @@ Item {
       if (!/^w[A-Za-z0-9_-]{1,32}$/.test(w) || !/^w[A-Za-z0-9_-]{1,32}:t[A-Za-z0-9_-]{1,32}$/.test(t)
           || !/^w[A-Za-z0-9_-]{1,32}:p[A-Za-z0-9_-]{1,32}$/.test(p) || t.split(":")[0] !== w || p.split(":")[0] !== w) return false
       if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/.test(root.sourceAlias)) return false
-      // Only the configured SSH alias and validated pane IDs leave this machine.
-      var jump = 'cd "$HOME/.config/omarchy/plugins/nixfred.infomarchy" && bun herdr-focus.ts "" ' + w + " " + t + " " + p + ' && cd "$HOME" && exec herdr'
-      Quickshell.execDetached(["uwsm-app", "--", "xdg-terminal-exec", "ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-t", "--", root.sourceAlias, jump])
+      // Focus on the server, then let the desktop client read the local clipboard.
+      // Keep the original SSH-only route for desktops without a compatible client.
+      var jump = 'cd "$HOME/.config/omarchy/plugins/nixfred.infomarchy" && bun herdr-focus.ts "" ' + w + " " + t + " " + p
+      var ssh = "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes"
+      var launch = [
+        'if ! herdr --help 2>&1 | grep -q -- "--remote-keybindings"; then',
+        '  exec ' + ssh + ' -t -- "$1" "$3"',
+        'fi',
+        ssh + ' -nT -- "$1" "$2" || exit $?',
+        'profile="$HOME/.config/herdr/$1-client.toml"',
+        'if [ -f "$profile" ] && [ -r "$profile" ]; then export HERDR_CONFIG_PATH="$profile"; fi',
+        'exec herdr --remote "$1" --remote-keybindings server'
+      ].join("\n")
+      Quickshell.execDetached(["uwsm-app", "--", "xdg-terminal-exec", "sh", "-c", launch,
+                               "infomarchy-herdr", root.sourceAlias, jump, jump + ' && cd "$HOME" && exec herdr'])
       return true
     }
     var item = session || {}
