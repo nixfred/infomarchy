@@ -4,6 +4,8 @@ All notable changes to Infomarchy. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+Milestone `milestone/infomarchy-remote-work-2026-12-19` includes recent Codex Desktop threads and headless turn status.
+
 ### Added
 - Shared dashboard snapshots with optional SSH source selection, stale reporting, per-integration timings, and a doctor command.
 - Work panel with task and project views, hourly history, fleet metrics, saved layouts, per-card scaling, skins, and presentation mode.

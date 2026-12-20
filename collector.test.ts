@@ -1,7 +1,7 @@
 import { sessionTitleTopic, projectNameSegment } from "./collector.ts";
 import { redactCredentials, redactCredentialsFull, modelServerConfig, modelServerState, modelPeers, shortcutHint } from "./collector.ts";
 
-import { recordedTasks, reportHistory, taskState, pollDelay, sourceCommand } from "./collector";
+import { turnMarker, recordedTasks, reportHistory, taskState, pollDelay, sourceCommand } from "./collector";
 
 describe("shared dashboard", () => {
   test("SSH failure retains only same-source data, suppresses events and backs off", () => {
@@ -20,6 +20,15 @@ describe("shared dashboard", () => {
     expect(decodeFrames(invoke()).service.failures).toBe(1);
     save("source", {alias:"other"});
     expect(JSON.parse(invoke())).toMatchObject({type:"error"});
+  });
+
+  test("desktop and terminal views of one turn count once", () => {
+    const stamp = Date.now();
+    const turn = { provider:"codex", project:"demo", session:"a", turnState:"done", turnAt:stamp };
+    const task = { ...turn, state:"done", at:stamp };
+    const duplicate = reportHistory(null,[turn],stamp,[task]);
+    expect(duplicate.completions).toHaveLength(1);
+    expect(reportHistory(duplicate,[],stamp,[task]).completions).toHaveLength(1);
   });
 
   test("append-only records resume at complete lines and reset after rotation", () => {
@@ -45,6 +54,16 @@ describe("shared dashboard", () => {
     expect(argv.at(-1)).toContain("--force-refresh");
     expect(argv.at(-1)).not.toContain("--usage-visible");
     expect(sourceCommand("", false, true)).toContain("--usage-visible");
+  });
+
+  test("headless turn detection separates active, completed, aborted and old events", () => {
+    const stamp = Date.now();
+    const event = (type: string) => JSON.stringify({ type:"event_msg",timestamp:new Date(stamp).toISOString(),payload:{type} });
+    expect(turnMarker(event("item_completed"),stamp)?.state).toBe("active");
+    expect(turnMarker(event("task_started"),stamp+180000)?.state).toBe("recent");
+    expect(turnMarker(event("token_count")+"\n"+event("task_complete"),stamp)?.state).toBe("done");
+    expect(turnMarker(event("turn_aborted"),stamp)?.state).toBe("stopped");
+    expect(turnMarker('{"type":"response_item","payload":{"type":"task_complete"}}',stamp)).toBeNull();
   });
 
   test("idle reports and consecutive failures back off with a firm ceiling", () => {

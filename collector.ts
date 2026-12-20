@@ -4844,6 +4844,58 @@ export function sourceCommand(alias: string, force: boolean, usage: boolean): st
     'PATH="$PATH:$HOME/.bun/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin" INFOMARCHY_SKIP_REFINEMENT=1 bun collector.ts ' + flags.join(" ")];
 }
 
+// SSH sessions often have no compositor title. Use the last explicit turn
+// marker; an item or token event is evidence of activity, not completion.
+export function turnMarker(tail: string, stamp: number) {
+  for (const line of tail.split("\n").reverse().slice(0, 64)) {
+    if (!line.includes('"event_msg"')) continue;
+    const e = parseJsonBounded(line, 2048, 12);
+    if (e?.type !== "event_msg") continue;
+    const at = Date.parse(e.timestamp);
+    if (!Number.isFinite(at) || at > stamp + 5000) continue;
+    const type = e.payload?.type;
+    if (type === "task_complete") return { state: "done", at };
+    if (type === "turn_aborted") return { state: "stopped", at };
+    if (["task_started","turn_started","item_started","item_completed","token_count","agent_message"].includes(type))
+      return { state: stamp - at < 90000 ? "active" : "recent", at };
+  }
+  return null;
+}
+
+export function recentThreads(sessions: any[], stamp: number, base = process.env.CODEX_HOME || join(HOME, ".codex")) {
+  const path = join(base, "state_5.sqlite");
+  const rows: any[] = [];
+  if (!existsSync(path)) return rows;
+  let db: Database | undefined;
+  try {
+    db = new Database(path, {readonly:true});
+    const records = db.query(`SELECT id, rollout_path, cwd, substr(coalesce(nullif(name,''), title),1,512) AS label, updated_at
+      FROM threads WHERE archived=0 AND updated_at>=? AND source IN ('vscode','cli')
+      ORDER BY updated_at DESC LIMIT 40`).all(Math.floor(stamp / 1000) - 86400) as any[];
+    const root = realpathSync(join(base, "sessions")) + "/";
+    for (const row of records) {
+      const session = cleanSessionId(row.id);
+      if (!session || typeof row.rollout_path !== "string" || rolloutSessionId(basename(row.rollout_path)) !== session) continue;
+      let file: string;
+      try { file = realpathSync(row.rollout_path); } catch { continue; }
+      if (!file.startsWith(root)) continue;
+      const turn = turnMarker(readHistoryTail(file, 65536) || "", stamp);
+      const project = basename(String(row.cwd || ""));
+      const at = turn?.at || row.updated_at * 1000;
+      const state = turn?.state || "recent";
+      const title = safePrompt(row.label);
+      rows.push({ provider:"codex", session, project, title, state, at });
+      const match = sessions.find(s => s.provider === "codex" && s.session === session);
+      if (!match) continue;
+      if (!match.topic && title) { match.topic = title; match.topicAt = at; }
+      match.turnState = state;
+      match.turnAt = at;
+      if (state === "active" && !match.attention) match.busy = true;
+    }
+  } catch {} finally { db?.close(); }
+  return rows;
+}
+
 export function recordedTasks(codex = join(process.env.CODEX_HOME || join(HOME, ".codex"), "goals_1.sqlite"),
     claude = join(process.env.CLAUDE_CONFIG_DIR || join(HOME, ".claude"), "tasks")) {
   const tasks: any[] = [];
@@ -4876,35 +4928,39 @@ export function recordedTasks(codex = join(process.env.CODEX_HOME || join(HOME, 
 export function taskState(s: any): string {
   if (s.attention === "done") return "done";
   if (s.attention === "blocked" || s.attention === "waiting") return s.attention;
+  if (!s.busy && s.turnState === "done") return "done";
+  if (!s.busy && s.turnState === "stopped") return "stopped";
   if (s.stale) return "stalled";
   return s.busy ? "working" : "idle";
 }
 
-export function reportHistory(previous: any, sessions: any[], stamp: number) {
+export function reportHistory(previous: any, sessions: any[], stamp: number, tasks: any[] = []) {
   const since = stamp - 7 * 86400000;
   const samples = (previous?.samples || []).filter((s: any) => s.at >= since).slice(-167);
   const hour = Math.floor(stamp / 3600000) * 3600000;
   const bucket = samples.at(-1)?.at === hour ? samples.pop() : { at: hour, peak: 0, requests: 0, completed: 0 };
   const done = new Set<string>(previous?.done || []);
   const completions = (previous?.completions || []).filter((s: any) => s.at >= since);
-  const current = [];
+  const current: string[] = [];
   let waiting = 0;
-  for (const session of sessions) {
+  const turns = tasks.filter(t => t.state === "done" && t.session && t.project && t.at >= since)
+    .map(t => ({ ...t, turnState: "done", turnAt: t.at }));
+  for (const session of [...sessions, ...turns]) {
     const state = taskState(session);
     if (state === "blocked" || state === "waiting") waiting++;
     if (state !== "done") continue;
-    const id = JSON.stringify([session.provider, session.session || session.pid, session.startedAt]);
+    const id = JSON.stringify([session.provider, session.session || session.pid, session.turnAt || session.startedAt]);
     current.push(id);
     if (!done.has(id)) {
-      bucket.completed++;
-      completions.unshift({ at: stamp, provider: session.provider, project: session.project });
+      if (!session.turnAt || session.turnAt >= hour) bucket.completed++;
+      completions.unshift({ at: session.turnAt || stamp, provider: session.provider, project: session.project });
       done.add(id);
     }
   }
   bucket.peak = Math.max(bucket.peak, sessions.length);
   bucket.requests = Math.max(bucket.requests, waiting);
   samples.push(bucket);
-  return { samples, done: current, completions: completions.slice(0, 100) };
+  return { samples, done: current, completions: completions.sort((a: any, b: any) => b.at - a.at).slice(0, 100) };
 }
 
 function fetchReport(alias: string) {
@@ -4951,7 +5007,7 @@ function sharedReport(fleet: any[]) {
       next: at + pollDelay(failures, !!report?.ai.sessions.length), success: report ? at : prior?.success || 0 };
     if (report) {
       const old = readJson(join(STATE_DIR, "work-history.json"));
-      const history = reportHistory(old?.source === alias ? old : null, report.ai.sessions, at);
+      const history = reportHistory(old?.source === alias ? old : null, report.ai.sessions, at, report.ai.tasks);
       store("work-history.json", { ...history, source: alias });
       for (const s of report.ai.sessions) s.taskState = taskState(s);
       report.service = { ...service, samples: history.samples, completions: history.completions };
@@ -5066,6 +5122,7 @@ async function runCollector() {
   attachSessionTopics(sessions, recent);
   attachHermesPromptTimes(sessions, hermesLastPromptTimes(sessions));
   attachGrokBotRoster(sessions, grokBot);
+  const threads = process.argv.includes("--report") ? recentThreads(sessions, now) : [];
   attachStaleness(sessions);
   await refineSessionTopics(sessions, recent, ollama);
   const notificationState = deriveNotificationEvents(prev.sessionNotifications, sessions);
@@ -5093,7 +5150,7 @@ async function runCollector() {
       workspaces: workspaceGroups(sessions),
       attention: sessions.filter((s: any) => s.attention),
       events: notificationState.events,
-      ...(process.argv.includes("--report") ? { tasks: recordedTasks(), probes, probesMs, historyMs: Math.round(performance.now() - phaseStart) - probesMs } : {}),
+      ...(process.argv.includes("--report") ? { tasks: [...recordedTasks(), ...threads], probes, probesMs, historyMs: Math.round(performance.now() - phaseStart) - probesMs } : {}),
       collisions: repoCollisions(sessions),
       counts, providers: { claude, codex, grok, grokBot, opencode, pi, omp, muse, hermes, kimi, cursor, ollama }, usage,
       usageDays: heatDays.map(localDayKey),
