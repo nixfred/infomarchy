@@ -4,6 +4,11 @@ All notable changes to Infomarchy. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-20
+
+- Fleet rows show memory and load on Linux and macOS without a remote plugin.
+- Completed turns stay deduplicated across temporary gaps in session discovery.
+
 ## [1.6.0] - 2026-12-20
 
 Milestone `milestone/infomarchy-remote-work-2026-12-19` includes recent Codex Desktop threads and headless turn status.

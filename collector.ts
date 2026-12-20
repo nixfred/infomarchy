@@ -4941,7 +4941,6 @@ export function reportHistory(previous: any, sessions: any[], stamp: number, tas
   const bucket = samples.at(-1)?.at === hour ? samples.pop() : { at: hour, peak: 0, requests: 0, completed: 0 };
   const done = new Set<string>(previous?.done || []);
   const completions = (previous?.completions || []).filter((s: any) => s.at >= since);
-  const current: string[] = [];
   let waiting = 0;
   const turns = tasks.filter(t => t.state === "done" && t.session && t.project && t.at >= since)
     .map(t => ({ ...t, turnState: "done", turnAt: t.at }));
@@ -4950,7 +4949,6 @@ export function reportHistory(previous: any, sessions: any[], stamp: number, tas
     if (state === "blocked" || state === "waiting") waiting++;
     if (state !== "done") continue;
     const id = JSON.stringify([session.provider, session.session || session.pid, session.turnAt || session.startedAt]);
-    current.push(id);
     if (!done.has(id)) {
       if (!session.turnAt || session.turnAt >= hour) bucket.completed++;
       completions.unshift({ at: session.turnAt || stamp, provider: session.provider, project: session.project });
@@ -4960,7 +4958,7 @@ export function reportHistory(previous: any, sessions: any[], stamp: number, tas
   bucket.peak = Math.max(bucket.peak, sessions.length);
   bucket.requests = Math.max(bucket.requests, waiting);
   samples.push(bucket);
-  return { samples, done: current, completions: completions.sort((a: any, b: any) => b.at - a.at).slice(0, 100) };
+  return { samples, done: [...done].slice(-1024), completions: completions.sort((a: any, b: any) => b.at - a.at).slice(0, 100) };
 }
 
 function fetchReport(alias: string) {
@@ -5214,7 +5212,7 @@ if (import.meta.main) {
       missing: ["flock", "timeout", ...(alias ? ["ssh"] : [])].filter(tool => !Bun.which(tool)),
       host: current ? cached.host : null, sessions: current ? cached.ai.sessions.length : 0, failures: state?.failures || 0,
       probes: current ? cached.ai.probes : {}, peers: current ? (cached.ai.fleet || []).map((r: any) =>
-        ({ host: r.host, up: r.ok, sessions: r.sessions?.length, needsYou: r.needsYou, models: r.metrics?.models?.length })) : [] }));
+        ({ host: r.host, up: r.ok, sessions: r.sessions?.length, needsYou: r.needsYou, memory: r.metrics?.memory, load: r.metrics?.load, models: r.metrics?.models?.length })) : [] }));
     process.exit(healthy ? 0 : 1);
   }
   if (process.argv.includes("--shared") || process.argv.includes("--source")) {

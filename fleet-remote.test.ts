@@ -95,6 +95,15 @@ describe("fleetRefreshDue", () => {
 });
 
 describe("refreshFleet + fleetSnapshot", () => {
+  test("resource estimates survive caching without inventing model or session data", async () => {
+    const hosts = [{ host: "mac", label: "mac" }];
+    const collect = async (header: string) => fleetSnapshot(parseFleetStoreText(JSON.stringify(
+      await refreshFleet(emptyFleetStore(), 1, hosts, async () => header + "\n1 /bin/claude", fakeProviderOf)
+    )))[0];
+    expect((await collect("IM_RES 3.42 56.6")).metrics).toEqual({ load: 3.42, memory: 57 });
+    expect((await collect("IM_RES 3 120")).metrics).toBeUndefined();
+    expect((await collect("IM_RES bad 20")).providers).toEqual([{provider:"claude",count:1}]);
+  });
   test("probes every configured host and groups agents per provider", async () => {
     const hosts = [{ label: "vps-hermes", host: "vps-hermes" }, { label: "dead-box", host: "dead-box" }];
     const runner: FleetRunner = async (cmd) => {

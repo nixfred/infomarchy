@@ -27,6 +27,8 @@ describe("shared dashboard", () => {
     const turn = { provider:"codex", project:"demo", session:"a", turnState:"done", turnAt:stamp };
     const task = { ...turn, state:"done", at:stamp };
     const duplicate = reportHistory(null,[turn],stamp,[task]);
+    const gap = reportHistory(duplicate,[],stamp+1000);
+    expect(reportHistory(gap,[turn],stamp+2000,[task]).completions).toHaveLength(1);
     expect(duplicate.completions).toHaveLength(1);
     expect(reportHistory(duplicate,[],stamp,[task]).completions).toHaveLength(1);
   });

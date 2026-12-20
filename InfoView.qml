@@ -39,9 +39,10 @@ Item {
     var stats = row.metrics || {}
     if (!row.ok) return "Unreachable"
     var agents = (row.providers || []).map(function(p) { return p.provider + " " + p.count }).join(", ")
-    if (!row.sessions) return (agents || "No agents detected") + "    ·    process counts only"
-    return row.sessions.length + " sessions    " + (row.needsYou || 0) + " waiting    " +
-      (stats.models ? "RAM " + stats.memory + "%    load " + stats.load + "    " + stats.models.join(", ") : "")
+    var summary = row.sessions ? row.sessions.length + " sessions    " + (row.needsYou || 0) + " waiting"
+                               : (agents || "No agents detected") + "    ·    process counts only"
+    if (stats.memory !== undefined) summary += "    RAM " + stats.memory + "%    load " + stats.load
+    return summary + (stats.models && stats.models.length ? "    " + stats.models.join(", ") : "")
   }
   function diagnostics() {
     return JSON.stringify({ version: desk.version, remote: !!service.source, ageSeconds: ageSeconds,

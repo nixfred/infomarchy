@@ -24,9 +24,10 @@ export type ProviderMatcher = (cmd: string[]) => string | null;
 
 export type FleetHostConfig = { label: string; host: string };
 export type FleetAgent = { provider: string; pid: number };
-export type FleetHostResult = { label: string; host: string; ok: boolean; agents: FleetAgent[]; checkedAt: number; latencyMs: number };
+type Resources = { metrics?: { memory: number; load: number } };
+export type FleetHostResult = Resources & { label: string; host: string; ok: boolean; agents: FleetAgent[]; checkedAt: number; latencyMs: number };
 export type FleetStore = { checkedAt: number; results: FleetHostResult[] };
-export type FleetSnapshotRow = { label: string; host: string; ok: boolean; checkedAt: number; providers: { provider: string; count: number }[] };
+export type FleetSnapshotRow = Resources & { label: string; host: string; ok: boolean; checkedAt: number; providers: { provider: string; count: number }[] };
 
 export const FLEET_REFRESH_MS = 30_000;
 export const FLEET_SSH_TIMEOUT_MS = 4_000;
@@ -37,7 +38,23 @@ const MAX_PROBE_BYTES = 65_536;
 // One shot, read-only, no shell state changed on the remote end. head -c
 // bounds the transfer even if the box has thousands of procs; the local
 // runner bounds it again on this end (see collector.ts's run()).
-const FLEET_PROBE_CMD = `ps -eo pid=,args= 2>/dev/null | head -c ${MAX_PROBE_BYTES}`;
+const FLEET_PROBE_CMD = `export LC_ALL=C
+if [ -r /proc/meminfo ] && [ -r /proc/loadavg ]; then
+  awk 'NR==1 {l=$1} /^MemTotal:/ {t=$2} /^MemAvailable:/ && t>0 {print "IM_RES",l,100*(1-$2/t)}' /proc/loadavg /proc/meminfo
+elif [ "$(uname -s)" = Darwin ]; then
+  vm_stat | awk -v t="$(sysctl -n hw.memsize)" -v l="$(sysctl -n vm.loadavg)" '
+    NR==1 {p=$8; split(l,a," ")}
+    /^Pages (active|wired down|occupied by compressor):/ {used+=$NF}
+    END {if(t>0 && p>0 && used>0) print "IM_RES",a[2],100*used*p/t}'
+fi
+ps -eo pid=,args= 2>/dev/null | head -c ${MAX_PROBE_BYTES - 128}`;
+
+function resources(value: unknown): Resources {
+  const { load, memory } = (value || {}) as Record<string, number>;
+  if (!Number.isFinite(load) || load < 0 || load > 9999 ||
+      !Number.isFinite(memory) || memory < 0 || memory > 100) return {};
+  return { metrics: { load: Math.round(load * 100) / 100, memory: Math.round(memory) } };
+}
 
 const HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,252})$/;
 const LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9 _-]{0,31})$/;
@@ -115,7 +132,7 @@ function normalizeHostResult(raw: unknown): FleetHostResult | null {
   const agents = Array.isArray(source.agents)
     ? source.agents.slice(0, MAX_AGENTS_PER_HOST).map(normalizeAgent).filter((a): a is FleetAgent => a !== null)
     : [];
-  return { label, host, ok: source.ok === true, agents, checkedAt: finite(source.checkedAt), latencyMs: finite(source.latencyMs) };
+  return { label, host, ok: source.ok === true, agents, ...resources(source.metrics), checkedAt: finite(source.checkedAt), latencyMs: finite(source.latencyMs) };
 }
 
 // Disk-persisted between collector ticks — collector.ts is re-invoked fresh
@@ -181,7 +198,9 @@ async function probeHost(config: FleetHostConfig, runner: FleetRunner, providerO
     // unreachable. A real host degrading to "not present", never a
     // fabricated one.
     const ok = output.trim().length > 0;
-    return { label: config.label, host: config.host, ok, agents: ok ? parseAgents(output, providerOf) : [], checkedAt: now, latencyMs: Date.now() - started };
+    const header = /^IM_RES ([\d.]+) ([\d.]+)$/m.exec(output);
+    const stats = header ? resources({ load: Number(header[1]), memory: Number(header[2]) }) : {};
+    return { label: config.label, host: config.host, ok, ...stats, agents: ok ? parseAgents(output, providerOf) : [], checkedAt: now, latencyMs: Date.now() - started };
   } catch {
     return { label: config.label, host: config.host, ok: false, agents: [], checkedAt: now, latencyMs: Date.now() - started };
   }
@@ -198,7 +217,7 @@ export function fleetSnapshot(store: FleetStore): FleetSnapshotRow[] {
     const counts = new Map<string, number>();
     for (const agent of result.agents) counts.set(agent.provider, (counts.get(agent.provider) || 0) + 1);
     return {
-      label: result.label, host: result.host, ok: result.ok, checkedAt: result.checkedAt,
+      label: result.label, host: result.host, ok: result.ok, checkedAt: result.checkedAt, ...resources(result.metrics),
       providers: [...counts.entries()].map(([provider, count]) => ({ provider, count })),
     };
   });
