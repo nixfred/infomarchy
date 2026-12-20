@@ -4,6 +4,11 @@ All notable changes to Infomarchy. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+### Added
+- Shared dashboard snapshots with optional SSH source selection, stale reporting, per-integration timings, and a doctor command.
+- Work panel with task and project views, hourly history, fleet metrics, saved layouts, per-card scaling, skins, and presentation mode.
+- Mobile viewer freshness, recent viewer counts, larger touch controls and scroll retention during refresh.
+
 ### Fixed
 - **Top-to-bottom collector, security, integration and UI bug sweep.** Fixed across all layers with 90+ new regression tests (872/872 passing):
   - *Collector & pricing (`collector.ts`, `git-cache.ts`, `hermes-usage.ts`):* Sorted live sessions newest-first before capping per-tick repository refreshes (preventing starvation of newly launched sessions when >24 directories are active); scanned all thread task directories in `childPids()` so multi-threaded agent children are visible; switched worker lock/cache checks to live `Date.now()` with atomic inode-checked lock claims; removed per-request `>200k` pricing surcharges from aggregate lifetime totals; priced OpenCode and Grok daily usage with full per-model token buckets and stripped provider prefixes in `rateForModel()`; tightened `providerOf()`/`hermesIsGateway()` daemon exclusions and ancestor deduplication; fixed `kimiHistory()` ordering/filtering, `processTreeSample()` `cutime+cstime` drops, ANSI prompt topic-worker respawn loops, `cursor-agent worker` borrowed hosts, Orca staleness, `--fleet-sessions` light mode, Hermes colon gateway lease IDs, OpenCode SQLite `-wal` staleness/totals/future-timestamp guards, snapshot sanitization before `web-snapshot.json`, `cpu()` clamping, peripheral `battery()` filtering, Codex `thread_name` redaction, and `hermes-usage.ts` empty-table / transient-failure preservation.

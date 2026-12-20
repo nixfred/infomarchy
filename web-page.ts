@@ -147,6 +147,7 @@ export function filterWebSnapshot(snapshot: any, privacy = true): any {
   });
   return {
     ...pick(snap, ["ts"]),
+    ...(snap.service ? { service: { success: Number(snap.service.success) || 0, failures: Number(snap.service.failures) || 0 } } : {}),
     user: privacy ? null : snap.user, host: privacy ? null : snap.host, machine,
     ai: {
       ...(Array.isArray(ai.usageDays) ? { usageDays: take(ai.usageDays, 31).map(String) } : {}),
@@ -168,8 +169,8 @@ export function filterWebSnapshot(snapshot: any, privacy = true): any {
         loaded: take(ollama.loaded, 8).map(m => pick(m, ["name"])),
         models: take(ollama.models, 12).map(m => pick(m, ["name", "size", "parameterSize"])),
       } } : {},
-      sessions: take(ai.sessions, 12).map(session),
-      attention: take(ai.attention, 8).map(session),
+      sessions: take(ai.sessions, 64).map(session),
+      attention: take(ai.attention, 64).map(session),
       recent: take(ai.recent, 24).map(row => ({
         ...pick(row, ["provider", "ts"]), project: folderName(row?.project),
         text: privacy ? obfuscatePrompt(row?.text) : String(row?.text || ""),
@@ -600,7 +601,7 @@ export function renderMachineSection(snap: any, prefs: DashPrefs = parseDashPref
 }
 
 function renderSessions(snap: any, prefs: DashPrefs = parseDashPrefs({}), theme: ThemeColors = FALLBACK_THEME): string {
-  const sessions = take(snap.ai?.sessions, 12);
+  const sessions = take(snap.ai?.sessions, 64);
   const m = meta("sessions", prefs);
   if (!sessions.length) return card("LIVE AI SESSIONS", `<p class="meta">none</p>`, "0 running", "sessions", m.on, m.order);
   const cards = sessions.map((item: any) => {
@@ -613,7 +614,7 @@ function renderSessions(snap: any, prefs: DashPrefs = parseDashPrefs({}), theme:
 }
 
 function renderNeeds(snap: any, prefs: DashPrefs = parseDashPrefs({}), theme: ThemeColors = FALLBACK_THEME): string {
-  const attention = take(snap.ai?.attention, 8);
+  const attention = take(snap.ai?.attention, 64);
   const m = meta("needs", prefs);
   if (!attention.length) return card("NEXT ACTIONS", `<p class="ok">nothing waiting — all sessions can continue</p>`, "", "needs", m.on, m.order);
   const rows = attention.map((item: any) => {
@@ -741,7 +742,7 @@ function renderLocalAi(snap: any, prefs: DashPrefs = parseDashPrefs({}), theme: 
 
 
 
-export const LIVE_SCRIPT = '(function(){function scale(){try{var n=Number(sessionStorage.getItem("im-scale"));return isFinite(n)&&n>=0.6&&n<=1.6?Math.round(n*10)/10:1}catch(e){return 1}}function setScale(n){n=Math.min(1.6,Math.max(0.6,Math.round(Number(n)*10)/10));try{sessionStorage.setItem("im-scale",String(n))}catch(e){}apply()}function apply(){var s=scale();document.documentElement.style.setProperty("--scale",String(s));var lab=document.getElementById("zoom-label");if(lab)lab.textContent=Math.round(s*100)+"%"}function prefsUrl(){var path=location.pathname;if(path.charAt(path.length-1)!=="/")path+="/";return path+"prefs"}function collect(){var sections={},order=[],chips=document.querySelectorAll("[data-toggle-section]");for(var i=0;i<chips.length;i++){var id=chips[i].getAttribute("data-toggle-section");if(id)sections[id]=!chips[i].classList.contains("off")}var blocks=document.querySelectorAll(".block[data-section]"),items=[];for(var j=0;j<blocks.length;j++)items.push({id:blocks[j].getAttribute("data-section"),order:Number((blocks[j].style.getPropertyValue("--stack-order")||j))});items.sort(function(a,b){return a.order-b.order});for(var k=0;k<items.length;k++)if(items[k].id)order.push(items[k].id);return{webSections:sections,webNarrowOrder:order}}function save(){fetch(prefsUrl(),{method:"POST",cache:"no-store",credentials:"omit",headers:{"content-type":"application/json"},body:JSON.stringify(collect())}).catch(function(){})}document.addEventListener("click",function(e){var t=e.target;if(!t||!t.closest)return;if(t.id==="zoom-in"){setScale(scale()+0.1);return}if(t.id==="zoom-out"){setScale(scale()-0.1);return}if(t.id==="zoom-label"){setScale(1);return}var chip=t.closest("[data-toggle-section]");if(chip){var sid=chip.getAttribute("data-toggle-section"),on=chip.classList.contains("off"),label=chip.getAttribute("data-label")||"";chip.classList.toggle("off",!on);chip.textContent=(on?"\\u25cf ":"\\u25cb ")+label;var block=document.querySelector(\'.block[data-section="\'+sid+\'"]\');if(block)block.classList.toggle("off",!on);save();return}var mv=t.closest("[data-move]");if(!mv)return;var dir=Number(mv.getAttribute("data-move")),msid=mv.getAttribute("data-section"),list=Array.prototype.slice.call(document.querySelectorAll(".block[data-section]"));list.sort(function(a,b){return Number(a.style.getPropertyValue("--stack-order"))-Number(b.style.getPropertyValue("--stack-order"))});var idx=-1;for(var n=0;n<list.length;n++)if(list[n].getAttribute("data-section")===msid)idx=n;var swap=idx+dir;if(idx<0||swap<0||swap>=list.length)return;var ao=list[idx].style.getPropertyValue("--stack-order"),bo=list[swap].style.getPropertyValue("--stack-order");list[idx].style.setProperty("--stack-order",bo);list[swap].style.setProperty("--stack-order",ao);save()});apply();var busy=0;function g(){if(busy)return;busy=1;fetch(location.pathname,{cache:"no-store",credentials:"omit"}).then(function(r){return r.ok?r.text():Promise.reject()}).then(function(h){var d=new DOMParser().parseFromString(h,"text/html");var n=d.getElementById("view"),c=document.getElementById("view");if(!n||!c)return;var ns=d.querySelector("style"),cs=document.querySelector("style");if(ns&&cs)cs.replaceWith(document.importNode(ns,true));var y=scrollY;c.replaceWith(document.importNode(n,true));scrollTo(0,y);apply()}).catch(function(){}).then(function(){busy=0})}setInterval(g,5000)})();';
+export const LIVE_SCRIPT = '(function(){function scale(){try{var n=Number(sessionStorage.getItem("im-scale"));return isFinite(n)&&n>=0.6&&n<=1.6?Math.round(n*10)/10:1}catch(e){return 1}}function setScale(n){n=Math.min(1.6,Math.max(0.6,Math.round(Number(n)*10)/10));try{sessionStorage.setItem("im-scale",String(n))}catch(e){}apply()}function apply(){var s=scale();document.documentElement.style.setProperty("--scale",String(s));var lab=document.getElementById("zoom-label");if(lab)lab.textContent=Math.round(s*100)+"%"}function prefsUrl(){var path=location.pathname;if(path.charAt(path.length-1)!=="/")path+="/";return path+"prefs"}function collect(){var sections={},order=[],chips=document.querySelectorAll("[data-toggle-section]");for(var i=0;i<chips.length;i++){var id=chips[i].getAttribute("data-toggle-section");if(id)sections[id]=!chips[i].classList.contains("off")}var blocks=document.querySelectorAll(".block[data-section]"),items=[];for(var j=0;j<blocks.length;j++)items.push({id:blocks[j].getAttribute("data-section"),order:Number((blocks[j].style.getPropertyValue("--stack-order")||j))});items.sort(function(a,b){return a.order-b.order});for(var k=0;k<items.length;k++)if(items[k].id)order.push(items[k].id);return{webSections:sections,webNarrowOrder:order}}function save(){fetch(prefsUrl(),{method:"POST",cache:"no-store",credentials:"omit",headers:{"content-type":"application/json"},body:JSON.stringify(collect())}).catch(function(){})}document.addEventListener("click",function(e){var t=e.target;if(!t||!t.closest)return;if(t.id==="zoom-in"){setScale(scale()+0.1);return}if(t.id==="zoom-out"){setScale(scale()-0.1);return}if(t.id==="zoom-label"){setScale(1);return}var chip=t.closest("[data-toggle-section]");if(chip){var sid=chip.getAttribute("data-toggle-section"),on=chip.classList.contains("off"),label=chip.getAttribute("data-label")||"";chip.classList.toggle("off",!on);chip.textContent=(on?"\\u25cf ":"\\u25cb ")+label;var block=document.querySelector(\'.block[data-section="\'+sid+\'"]\');if(block)block.classList.toggle("off",!on);save();return}var mv=t.closest("[data-move]");if(!mv)return;var dir=Number(mv.getAttribute("data-move")),msid=mv.getAttribute("data-section"),list=Array.prototype.slice.call(document.querySelectorAll(".block[data-section]"));list.sort(function(a,b){return Number(a.style.getPropertyValue("--stack-order"))-Number(b.style.getPropertyValue("--stack-order"))});var idx=-1;for(var n=0;n<list.length;n++)if(list[n].getAttribute("data-section")===msid)idx=n;var swap=idx+dir;if(idx<0||swap<0||swap>=list.length)return;var ao=list[idx].style.getPropertyValue("--stack-order"),bo=list[swap].style.getPropertyValue("--stack-order");list[idx].style.setProperty("--stack-order",bo);list[swap].style.setProperty("--stack-order",ao);save()});apply();var busy=0;function g(){if(busy)return;busy=1;fetch(location.pathname,{cache:"no-store",credentials:"omit"}).then(function(r){return r.ok?r.text():Promise.reject()}).then(function(h){var d=new DOMParser().parseFromString(h,"text/html");var n=d.getElementById("view"),c=document.getElementById("view");if(!n||!c)return;var ns=d.querySelector("style"),cs=document.querySelector("style");if(ns&&cs)cs.replaceWith(document.importNode(ns,true));var y=scrollY,b=c.querySelector(".board"),top=b?b.scrollTop:0;c.replaceWith(document.importNode(n,true));scrollTo(0,y);apply();b=document.querySelector(".board");if(b)b.scrollTop=top}).catch(function(){var node=document.querySelector(".freshness");if(node){node.classList.add("stale");node.textContent="Offline · last snapshot shown"}}).then(function(){busy=0})}document.addEventListener("visibilitychange",function(){if(!document.hidden)g()});setInterval(function(){if(!document.hidden)g()},5000)})();';
 
 function backgroundImg(hasBackground: boolean, revision = ""): string {
   if (!hasBackground) return "";
@@ -835,6 +836,20 @@ span.privacy-status.on { color:var(--yellow); }
 @media (max-width:640px) {
   .grid { grid-template-columns:1fr; }
   .sessions { grid-template-columns:1fr; }
+  .strip-chip, .icon-btn, a.refresh { min-height:36px; display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box; }
+  .strip-chip { flex:1 0 28%; }
+  .desk { min-height:0; height:calc(100dvh / var(--scale, 1) - 16px); }
+  .board { min-height:0; overflow-y:auto; overscroll-behavior:contain; }
+  .block { flex-shrink:0; }
+  span.privacy-status { font-size:10px; }
+  .strip { gap:4px; }
+  .session, .row { overflow-wrap:anywhere; }
+  .stage { min-height:0; }
+}
+.freshness { color:var(--green); font-size:12px; }
+.freshness.stale { color:var(--yellow); }
+@media (max-height:550px) and (max-width:640px) {
+  .strip-chip { flex-basis:16%; min-height:26px; }
 }
 `;
 }
@@ -868,6 +883,10 @@ export function renderPage(snap: any, refreshPath: string, nonce = "", prefs: Da
   rows.push(`<title>Infomarchy</title><style>${pageCss(theme, hasBackground, bgRev)}</style></head>`);
   rows.push(`<body>`);
   rows.push(`<div id="view" class="stage">${backgroundImg(hasBackground, bgRev)}<div class="desk">`);
+  const age = Math.max(0, Math.floor((Date.now() - (snap.service?.success || snap.ts || Date.now())) / 1000));
+  const stale = age > 45 || !!snap.service?.failures;
+  const label = snap.host ? escapeHtml(snap.host, 64) : "Infomarchy";
+  rows.push(`<div class="freshness${stale ? " stale" : ""}" role="status">${label} · ${stale ? "STALE" : "Live"} · ${age}s ago · ${snap.ai.sessions?.length || 0} sessions · ${snap.ai.attention?.length || 0} signals</div>`);
   rows.push(`<div class="strip">${strip.join("")}<span id="privacy" class="privacy-status${prefs.privacyMode ? " on" : ""}">PRIVACY ${prefs.privacyMode ? "ON" : "OFF"} · controlled on desktop</span><a class="refresh" href="${escapeHtml(refreshPath, 200)}">Refresh</a></div>`);
   rows.push(`<div class="board"><div class="columns"><div class="left">`);
   rows.push(renderSessions(snap, prefs, theme));

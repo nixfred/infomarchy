@@ -723,8 +723,8 @@ function processStart(pid: number): string {
   return raw ? raw.slice(raw.lastIndexOf(")") + 2).split(" ")[19] || "" : "";
 }
 
-function writeWebStatus(ready: boolean, mode: string, origin: string, message: string): void {
-  writePrivateStateFile(STATE_DIR, "web-status.json", JSON.stringify({ ready, mode, origin, message, pid: process.pid, start: processStart(process.pid) }));
+function writeWebStatus(ready: boolean, mode: string, origin: string, message: string, viewers = 0): void {
+  writePrivateStateFile(STATE_DIR, "web-status.json", JSON.stringify({ ready, mode, origin, message, viewers, viewerAt: Date.now(), pid: process.pid, start: processStart(process.pid) }));
 }
 
 export function webStatus(): { running: boolean; ready: boolean; mode: string; origin: string; message: string } {
@@ -786,6 +786,8 @@ export async function serve(mode = process.argv[3], integration = { inspectTails
   const requestedPort = process.env.INFOMARCHY_WEB_PORT === "0" ? 0 : (validPort(process.env.INFOMARCHY_WEB_PORT) || config.port);
   const externalHost = new URL(externalOrigin).host.toLowerCase();
   let ready = false;
+  const recentViewers = new Map<string, number>();
+  let lastViewerUpdate = 0;
   let server: ReturnType<typeof Bun.serve>;
   try {
     server = Bun.serve({
@@ -846,6 +848,15 @@ export async function serve(mode = process.argv[3], integration = { inspectTails
           body,
           contentType,
         });
+        if (viewer && result.status === 200 && method === "GET") {
+          const stamp = Date.now();
+          recentViewers.set(viewer.id, stamp);
+          if (stamp - lastViewerUpdate >= 10000) {
+            lastViewerUpdate = stamp;
+            for (const [id, seen] of recentViewers) if (stamp - seen >= 60000) recentViewers.delete(id);
+            try { writeWebStatus(true, mode, externalOrigin, "", recentViewers.size); } catch {}
+          }
+        }
         return new Response(result.body, { status: result.status, headers: result.headers });
       },
     });

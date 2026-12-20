@@ -13,6 +13,8 @@ Item {
   property int refreshMs: 4000
   property bool active: true
   property var snap: ({})
+  readonly property string sourceAlias: String((snap.service || {}).source || "")
+  readonly property bool remoteSource: sourceAlias !== ""
   property bool ready: false
   property string error: ""
   // Resolve the script itself so a missing trailing slash on a directory URL
@@ -200,6 +202,7 @@ Item {
     command: {
       var cmd = ["bun", root.collectorPath, "--id", root.instance]
       if (root.demoMode) return cmd.concat(["--demo"])
+      cmd.push("--shared")
       if (root.forceRefreshArmed) cmd.push("--force-refresh")
       if (root.usageVisible) cmd.push("--usage-visible")
       return cmd
@@ -361,7 +364,7 @@ Item {
   // build its paths from HOME and keep a timer as the floor, so the desk stays
   // live when nothing it watches happens to change.
   Timer {
-    interval: root.refreshMs
+    interval: root.refreshMs * (root.snap.service && root.snap.service.failures ? Math.min(4, Math.pow(2, root.snap.service.failures)) : 1)
     running: root.active
     repeat: true
     triggeredOnStart: true
@@ -416,6 +419,7 @@ Item {
   }
 
   function focusWindow(address) {
+    if (root.remoteSource) return false
     var addr = String(address || "").replace(/^0x/, "")
     if (!/^[0-9A-Fa-f]{1,32}$/.test(addr)) return
     if (root.snap && root.snap.hyprLua)
@@ -462,6 +466,7 @@ Item {
   // Focus a Hyprland workspace by number, on both dispatch syntaxes. Used only
   // by the REMOTE card, whose agents have no window here to focus.
   function focusWorkspace(workspace) {
+    if (root.remoteSource) return false
     var ws = String(workspace || "")
     if (!/^[1-9][0-9]?$/.test(ws)) return false
     if (root.snap && root.snap.hyprLua)
@@ -475,6 +480,7 @@ Item {
   // After focusing the terminal, select that pane so the agent is on screen.
   // Both values come from the collector and are validated here again.
   function focusTmuxPane(server, paneId) {
+    if (root.remoteSource) return false
     var pane = String(paneId || ""), sock = String(server || "")
     if (!/^%\d{1,9}$/.test(pane)) return false
     if (sock && !/^\/[A-Za-z0-9_.\/-]{1,255}$/.test(sock)) return false
@@ -500,6 +506,7 @@ Item {
   // window to raise: `orca terminal switch <handle>` brings the right tab
   // forward, and the handle came from the agent's own environment.
   function focusOrcaTerminal(host) {
+    if (root.remoteSource) return false
     var handle = String((host || {}).handle || "")
     if (!/^term_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(handle)) return false
     Quickshell.execDetached(["bun", root.orcaFocusPath, handle])
@@ -507,6 +514,7 @@ Item {
   }
 
   function focusHerdrPane(host) {
+    if (root.remoteSource) return false
     var h = host || {}
     var workspace = herdrId(h.workspaceId, "workspace"), tab = herdrId(h.tabId, "tab"), pane = herdrId(h.paneId, "pane")
     if (!workspace && !tab && !pane) return false
@@ -520,6 +528,7 @@ Item {
   // is the "jump to it" we want. Best effort — not verified against a live
   // Boomux shell on the development machine. Ids are shape-checked; argv only.
   function focusBoomuxShell(host) {
+    if (root.remoteSource) return false
     var h = host || {}
     // Verified live (Boomux 1.9.7): `open <shell-id> --workspace <NAME>` shows the
     // Workspace and re-focuses the existing terminal; the BOOMUX_WORKSPACE_ID
@@ -540,6 +549,7 @@ Item {
   // daemon owns it (`claude stop`, conversation kept); otherwise SIGTERM the
   // exact process the card described (pid + start time re-verified by the helper).
   function canStopSession(session) {
+    if (root.remoteSource) return false
     var item = session || {}
     return item.provider === "claude" && /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/.test(String(item.jobId || "")) &&
       (item.hosts || []).some(function(h) { return h && h.kind === "background" })
@@ -551,6 +561,7 @@ Item {
     return true
   }
   function canEndProcess(session) {
+    if (root.remoteSource) return false
     var item = session || {}
     return Number.isInteger(Number(item.pid)) && Number(item.pid) > 1 && Number(item.startedAt) > 0
   }
@@ -565,6 +576,7 @@ Item {
   // `no-mistakes attach` joins the active pipeline run for a repository, so
   // the jump is a terminal opened in the worker's own directory.
   function attachDaemonRun(host, session) {
+    if (root.remoteSource) return false
     var owner = String((host || {}).attach || "")
     if (owner !== "no-mistakes") return false
     var cwd = String((session || {}).cwd || "")
@@ -574,6 +586,7 @@ Item {
   }
 
   function attachBackground(session) {
+    if (root.remoteSource) return false
     var item = session || {}
     var host = (item.hosts || []).filter(function(h) { return h && h.kind === "background" && h.attachId })[0]
     var id = host ? String(host.attachId) : String(item.session || "")
@@ -582,6 +595,20 @@ Item {
     return true
   }
   function focusSession(session) {
+    if (root.remoteSource) {
+      if (root.snap.service.failures || Date.now() - root.snap.service.success > 60000) return false
+      var target = ((session || {}).hosts || []).find(function(h) { return h.kind === "herdr" || h.kind === "tmux" })
+      if (!target) return false
+      if (target.kind === "tmux") return focusFleetSession(root.sourceAlias, target)
+      var w = String(target.workspaceId || ""), t = String(target.tabId || ""), p = String(target.paneId || "")
+      if (!/^w[A-Za-z0-9_-]{1,32}$/.test(w) || !/^w[A-Za-z0-9_-]{1,32}:t[A-Za-z0-9_-]{1,32}$/.test(t)
+          || !/^w[A-Za-z0-9_-]{1,32}:p[A-Za-z0-9_-]{1,32}$/.test(p) || t.split(":")[0] !== w || p.split(":")[0] !== w) return false
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/.test(root.sourceAlias)) return false
+      // Only the configured SSH alias and validated pane IDs leave this machine.
+      var jump = 'cd "$HOME/.config/omarchy/plugins/nixfred.infomarchy" && bun herdr-focus.ts "" ' + w + " " + t + " " + p + ' && cd "$HOME" && exec herdr'
+      Quickshell.execDetached(["uwsm-app", "--", "xdg-terminal-exec", "ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-t", "--", root.sourceAlias, jump])
+      return true
+    }
     var item = session || {}
     if (!(item.window && item.window.address)) {
       // No window we can point at: Boomux can (re)open the shell's own terminal,
@@ -625,6 +652,7 @@ Item {
   }
 
   function moveWindowToWorkspace(address, workspace) {
+    if (root.remoteSource) return false
     var addr = String(address || "").replace(/^0x/, "")
     var target = Number(workspace)
     if (!/^[0-9a-f]+$/i.test(addr) || !Number.isInteger(target) || target < 1 || target > 99) return false
@@ -636,6 +664,7 @@ Item {
   }
 
   function canResume(provider, sessionId) {
+    if (root.remoteSource) return false
     var supported = ["claude", "codex", "grok", "hermes", "opencode", "pi", "omp", "muse", "cursor", "claude-attach"]
     return supported.indexOf(String(provider || "").toLowerCase()) >= 0 &&
       /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/.test(String(sessionId || ""))
@@ -648,6 +677,7 @@ Item {
   }
 
   function canOpenProject(cwd) {
+    if (root.remoteSource) return false
     var path = String(cwd || "")
     return path === "~" || path.indexOf("~/") === 0 || path.indexOf("/") === 0
   }
@@ -687,6 +717,7 @@ Item {
   }
 
   function controlOllama(action, model) {
+    if (root.remoteSource) return false
     var operation = String(action || ""), name = String(model || "")
     if (root.ollamaBusy || ["load", "unload"].indexOf(operation) < 0 || !/^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,255}$/.test(name)) return false
     root.ollamaBusy = true
@@ -741,6 +772,7 @@ Item {
   }
 
   function controlContainer(action, name) {
+    if (root.remoteSource) return false
     var operation = String(action || ""), id = String(name || "")
     if (root.containerBusy || ["start", "stop"].indexOf(operation) < 0 || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(id)) return false
     root.containerBusy = true

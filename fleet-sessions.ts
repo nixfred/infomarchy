@@ -38,7 +38,14 @@ export type FleetSessionRow = {
   stale: boolean;
   tmux: { session: string; window: string; pane: string } | null;
 };
+type Metrics = { memory: number; load: number; models: string[] };
+function fleetMetrics(raw: any): { metrics?: Metrics } {
+  if (!raw || !Array.isArray(raw.models)) return {};
+  return { metrics: { memory: Math.min(100, Math.round(finite(raw.memory))),
+    load: Math.min(9999, finite(raw.load)), models: raw.models.slice(0, 12).map((m: unknown) => text(m, 64)) } };
+}
 export type FleetSessionHostResult = {
+  metrics?: Metrics;
   host: string;
   // "ok" — the host answered with sessions.
   // "unsupported" — reachable, but no Infomarchy/bun over there. Not an error:
@@ -82,7 +89,7 @@ export function fleetSessionsEnabled(env: NodeJS.Dict<string> | NodeJS.ProcessEn
 }
 
 export function probeCommand(collectorPath: string): string {
-  return `${PROBE_PREAMBLE}; [ -f "${collectorPath}" ] || { echo FLEET_SESSIONS_UNSUPPORTED; exit 0; }; "$B" "${collectorPath}" --fleet-sessions 2>/dev/null | head -c ${MAX_PROBE_BYTES}`;
+  return `${PROBE_PREAMBLE}; [ -f "${collectorPath}" ] || { echo FLEET_SESSIONS_UNSUPPORTED; exit 0; }; "$B" "${collectorPath}" --fleet-sessions --metrics 2>/dev/null | head -c ${MAX_PROBE_BYTES}`;
 }
 
 export function sshArgs(host: string, collectorPath: string): string[] {
@@ -151,7 +158,7 @@ export function normalizeSession(raw: unknown): FleetSessionRow | null {
   };
 }
 
-export function parseSessions(output: string): { status: FleetSessionHostResult["status"]; sessions: FleetSessionRow[] } {
+export function parseSessions(output: string): { metrics?: Metrics; status: FleetSessionHostResult["status"]; sessions: FleetSessionRow[] } {
   const body = String(output || "").trim();
   if (!body) return { status: "error", sessions: [] };
   if (body === "FLEET_SESSIONS_UNSUPPORTED") return { status: "unsupported", sessions: [] };
@@ -166,7 +173,7 @@ export function parseSessions(output: string): { status: FleetSessionHostResult[
     .slice(0, MAX_SESSIONS_PER_HOST)
     .map(normalizeSession)
     .filter((row: FleetSessionRow | null): row is FleetSessionRow => row !== null);
-  return { status: "ok", sessions };
+  return { status: "ok", sessions, ...fleetMetrics((parsed as any).metrics) };
 }
 
 function normalizeHostResult(raw: unknown): FleetSessionHostResult | null {
@@ -180,7 +187,7 @@ function normalizeHostResult(raw: unknown): FleetSessionHostResult | null {
   const sessions = Array.isArray(source.sessions)
     ? source.sessions.slice(0, MAX_SESSIONS_PER_HOST).map(normalizeSession).filter((row): row is FleetSessionRow => row !== null)
     : [];
-  return { host, status, sessions, checkedAt: finite(source.checkedAt), latencyMs: finite(source.latencyMs) };
+  return { host, status, sessions, ...fleetMetrics(source.metrics), checkedAt: finite(source.checkedAt), latencyMs: finite(source.latencyMs) };
 }
 
 // Same shape of trust as fleet-remote's store: the file on disk was written by
@@ -217,8 +224,8 @@ async function probeHost(config: FleetHostConfig, runner: FleetRunner, collector
   const started = Date.now();
   try {
     const output = await runner(sshArgs(config.host, collectorPath), FLEET_SESSIONS_SSH_TIMEOUT_MS);
-    const { status, sessions } = parseSessions(output);
-    return { host: config.host, status, sessions, checkedAt: now, latencyMs: Date.now() - started };
+    const { status, sessions, metrics } = parseSessions(output);
+    return { host: config.host, status, sessions, ...fleetMetrics(metrics), checkedAt: now, latencyMs: Date.now() - started };
   } catch {
     return { host: config.host, status: "error", sessions: [], checkedAt: now, latencyMs: Date.now() - started };
   }
@@ -253,7 +260,7 @@ export function mergeFleetSessions(rows: any[], store: FleetSessionStore): any[]
     if (!row?.ok || !result || result.status !== "ok") return row;
     return {
       ...row,
-      sessions: result.sessions,
+      sessions: result.sessions, ...fleetMetrics(result.metrics),
       // The card needs this without walking the list to decide whether to glow.
       needsYou: result.sessions.filter(session => session.attention === "waiting" || session.attention === "blocked").length,
     };
@@ -286,10 +293,10 @@ export function fleetSessionRowFromLocal(session: any): FleetSessionRow | null {
   });
 }
 
-export function fleetSessionsPayload(sessions: any[]): string {
+export function fleetSessionsPayload(sessions: any[], metrics?: Metrics): string {
   const rows = (Array.isArray(sessions) ? sessions : [])
     .map(fleetSessionRowFromLocal)
     .filter((row): row is FleetSessionRow => row !== null)
     .slice(0, MAX_SESSIONS_PER_HOST);
-  return JSON.stringify({ v: 1, sessions: rows });
+  return JSON.stringify({ v: 1, sessions: rows, ...fleetMetrics(metrics) });
 }

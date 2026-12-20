@@ -6,6 +6,14 @@ import {
   DEFAULT_CIDRS, displayMount, escapeHtml, fmtBytes, fmtRate, handleRequest, hasValidBackgroundImage, ipAllowed, maskSnapshot,
   parseCidr, parseCidrList, parseAsciiQr, parsePrefsPatch, tokensEqual, newToken, ipv4ToInt, wifiLabel,
 } from "./web-server";
+test("mobile status preserves freshness without leaking service history", () => {
+  const html = renderPage({ ts: Date.now(), host: "internal-host", ai: {sessions:[],tasks:[{title:"private-task"}]},
+    service: {success: Date.now(), failures:1, source:"private-label", completions:[{project:"secret-project"}]} },
+    "/", "", parseDashPrefs({privacyMode:true}));
+  expect(html).toContain("STALE");
+  expect(html).not.toMatch(/internal-host|private-task|private-label|secret-project/);
+});
+
 import { LIVE_SCRIPT, obfuscatePrompt, parseDashPrefs, parseThemeColors, providerColorHex, renderPage, renderUsageSection, webSectionEnabled } from "./web-page";
 
 const root = mkdtempSync(join(tmpdir(), "infomarchy-web-"));

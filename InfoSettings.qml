@@ -60,6 +60,47 @@ Item {
   // explicitly asked to group keeps its group card, since asking to group it is
   // asking to keep seeing it.
   property bool hideQuietSessions: true
+  property string skin: "theme"
+  property string density: "comfortable"
+  property var cardSizes: ({})
+  property var profiles: ({})
+  property bool presenting: false
+  function setLook(key, value) {
+    if (key !== "skin" && key !== "density") return
+    var patch = {}
+    patch[key] = value
+    root[key] = value
+    persist(patch)
+  }
+  function resizeCard(id) {
+    var sizes = Object.assign({}, cardSizes)
+    var n = Number(sizes[id] || 100)
+    sizes[id] = n >= 140 ? 80 : n + 20
+    cardSizes = sizes
+    persist({ cardSizes: sizes })
+  }
+  function saveLayout(slot) {
+    var visible = {}
+    for (var d of definitions) visible[d.id] = sectionEnabled(d.id)
+    var data = { sections: visible, rightOrder: rightOrder, opsOrder: opsOrder, skin: skin,
+      density: density, cardSizes: cardSizes, deskFontPercent: deskFontPercent,
+      cardTransparency: cardTransparency, brightText: brightText }
+    var patch = {}
+    patch[slot] = JSON.parse(JSON.stringify(data))
+    profiles = Object.assign({}, profiles, patch)
+    persist(patch)
+  }
+  function loadLayout(slot) {
+    var data = profiles[slot]
+    if (!data) return
+    var patch = {}
+    for (var key of ["sections","rightOrder","opsOrder","skin","density","cardSizes","deskFontPercent","cardTransparency","brightText"]) {
+      if (data[key] === undefined) continue
+      patch[key] = data[key]
+      root[key] = data[key]
+    }
+    persist(patch)
+  }
   property int deskFontPercent: 100
   property int cardTransparency: 38
   property bool brightText: false
@@ -82,7 +123,10 @@ Item {
     deskFontPercent = 100
     cardTransparency = 38
     brightText = false
-    persist({ deskFontPercent: deskFontPercent, cardTransparency: cardTransparency, brightText: brightText })
+    density = "comfortable"
+    skin = "theme"
+    cardSizes = ({})
+    persist({ deskFontPercent: deskFontPercent, cardTransparency: cardTransparency, brightText: brightText, density: density, skin: skin, cardSizes: cardSizes })
   }
   // How the SESSIONS card orders its cards. "recent" is newest first, which
   // is what the desk has always done. "terminal" keeps every card but puts
@@ -180,6 +224,11 @@ Item {
       hideQuietSessions = !parsed || parsed.hideQuietSessions !== false
       sessionSort = parsed && sessionSorts.indexOf(String(parsed.sessionSort)) >= 0 ? String(parsed.sessionSort) : "recent"
       moduleStrip = parsed && moduleStrips.indexOf(String(parsed.moduleStrip)) >= 0 ? String(parsed.moduleStrip) : "always"
+      skin = parsed && ["theme","midnight","graphite","forest"].indexOf(parsed.skin) >= 0 ? parsed.skin : "theme"
+      density = parsed && ["compact","comfortable","expanded"].indexOf(parsed.density) >= 0 ? parsed.density : "comfortable"
+      cardSizes = (parsed && parsed.cardSizes) || ({})
+      profiles = ({ layout1: parsed && parsed["layout1"], layout2: parsed && parsed["layout2"], layout3: parsed && parsed["layout3"] })
+      presenting = !!(parsed && parsed.presenting && parsed.privacyMode)
       deskFontPercent = parsed && Number.isInteger(parsed.deskFontPercent) && parsed.deskFontPercent >= 80 && parsed.deskFontPercent <= 150 ? parsed.deskFontPercent : 100
       cardTransparency = parsed && Number.isInteger(parsed.cardTransparency) && parsed.cardTransparency >= 0 && parsed.cardTransparency <= 100 ? parsed.cardTransparency : 38
       brightText = !!(parsed && parsed.brightText === true)
@@ -225,6 +274,7 @@ Item {
       hideQuietSessions = true
       sessionSort = "recent"
       moduleStrip = "always"
+      skin = "theme"; density = "comfortable"; cardSizes = ({}); profiles = ({}); presenting = false
       deskFontPercent = 100
       cardTransparency = 38
       brightText = false
@@ -256,7 +306,7 @@ Item {
   function persist(patch) {
     var next = JSON.parse(JSON.stringify(pendingPatch))
     for (var key in patch) {
-      if (patch[key] && typeof patch[key] === "object" && !Array.isArray(patch[key])) {
+      if (key !== "cardSizes" && !/^layout[123]$/.test(key) && patch[key] && typeof patch[key] === "object" && !Array.isArray(patch[key])) {
         var merged = next[key] || {}
         for (var entry in patch[key]) merged[entry] = patch[key][entry]
         next[key] = merged
@@ -559,7 +609,13 @@ Item {
     repeat: false
     onTriggered: root.privacyUnlockCount = 0
   }
+  function present(enabled) {
+    presenting = enabled
+    privacyMode = true
+    persist({ presenting: enabled, privacyMode: true })
+  }
   function setPrivacyMode(enabled) {
+    if (presenting && !enabled) return
     privacyUnlockCount = 0
     privacyUnlockReset.stop()
     privacyMode = !!enabled

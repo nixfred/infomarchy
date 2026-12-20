@@ -12,7 +12,8 @@ export function withStateLock<T>(directory: string, name: string, action: () => 
     const st = fstatSync(fd);
     if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid!() || (st.mode & 0o077) || st.size !== 0)
       throw new Error("Invalid settings lock");
-    const result = Bun.spawnSync(["/usr/bin/timeout", "-k", "1", "3", "/usr/bin/flock", "--wait", "2", "0"], {
+    const wait = name === "collection.lock" ? 24 : 2;
+    const result = Bun.spawnSync(["/usr/bin/timeout", "-k", "1", String(wait + 1), "/usr/bin/flock", "--wait", String(wait), "0"], {
       stdin: fd, stdout: "ignore", stderr: "ignore", env: { PATH: "/usr/bin:/bin" },
     });
     if (result.exitCode !== 0) throw new Error("Settings are busy. Try again.");

@@ -7,7 +7,7 @@ import { parseJsonBounded, readRegularFileLimited, writePrivateStateFile } from 
 import { withStateLock } from "./state-lock";
 
 const MAPS = ["sections", "webSections", "attentionMuted", "pinnedPrompts", "seenChanges", "notificationEvents", "notificationProviders", "sessionGroups"];
-const BOOLS = ["notificationsEnabled", "quietHoursEnabled", "dashboardVisible", "privacyMode", "webEnabled", "hideQuietSessions", "wallpaperPassthrough", "brightText"];
+const BOOLS = ["notificationsEnabled", "quietHoursEnabled", "dashboardVisible", "privacyMode", "webEnabled", "hideQuietSessions", "wallpaperPassthrough", "brightText", "presenting"];
 const STRINGS = ["selectedOllamaModel", "ollamaHost"];
 const ORDERS = ["rightOrder", "opsOrder", "webNarrowOrder"];
 const BAD_KEYS = ["__proto__", "prototype", "constructor", "toJSON", "toString", "valueOf"];
@@ -40,6 +40,12 @@ function validPatch(patch: any): boolean {
     if (key === "quietStartHour" || key === "quietEndHour") return Number.isInteger(value) && value >= 0 && value <= 23;
     if (key === "sessionQuietMinutes") return Number.isInteger(value) && value >= 0 && value <= 10080;
     if (key === "deskWorkspace") return Number.isInteger(value) && value >= 0 && value <= 999;
+    if (key === "skin") return ["theme", "midnight", "graphite", "forest"].includes(value);
+    if (key === "density") return ["compact", "comfortable", "expanded"].includes(value);
+    if (key === "cardSizes") return object(value) && Object.entries(value).length <= 32 &&
+      Object.entries(value).every(([k,v]) => /^[a-zA-Z]{1,32}$/.test(k) && !BAD_KEYS.includes(k) && [80,100,120,140].includes(Number(v)) && typeof v === "number");
+    if (/^layout[123]$/.test(key)) return object(value) && Object.keys(value).every(k =>
+      ["sections", "rightOrder", "opsOrder", "skin", "density", "cardSizes", "deskFontPercent", "cardTransparency", "brightText"].includes(k)) && validPatch(value);
     if (key === "deskFontPercent") return Number.isInteger(value) && value >= 80 && value <= 150;
     if (key === "cardTransparency") return Number.isInteger(value) && value >= 0 && value <= 100;
     return false;
@@ -82,6 +88,7 @@ export function patchDashboard(directory: string, patch: unknown): boolean {
       // choice; a later explicit enable may be coalesced into the same batch.
       if (Object.hasOwn(patch as object, "webAccessMode") && !Object.hasOwn(patch as object, "webEnabled")) current.webEnabled = false;
       if (Object.hasOwn(patch as object, "manualHttps") && current.webAccessMode === "manual") current.webEnabled = false;
+      if (current.presenting) current.privacyMode = true;
       current.version = 4;
       const text = JSON.stringify(current, null, 2) + "\n";
       return Buffer.byteLength(text) <= 256 * 1024 && writePrivateStateFile(directory, "dashboard.json", text);

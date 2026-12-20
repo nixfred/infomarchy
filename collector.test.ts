@@ -1,6 +1,83 @@
 import { sessionTitleTopic, projectNameSegment } from "./collector.ts";
 import { redactCredentials, redactCredentialsFull, modelServerConfig, modelServerState, modelPeers, shortcutHint } from "./collector.ts";
 
+import { recordedTasks, reportHistory, taskState, pollDelay, sourceCommand } from "./collector";
+
+describe("shared dashboard", () => {
+  test("SSH failure retains only same-source data, suppresses events and backs off", () => {
+    const home = mkdtempSync(join(testRoot, "unavailable-"));
+    const dir = join(home, "infomarchy");
+    mkdirSync(dir, {mode:0o700});
+    symlinkSync("/usr/bin/false", join(home, "ssh"));
+    const invoke = () => Bun.spawnSync([process.execPath, join(import.meta.dir, "collector.ts"), "--shared"], {
+      env: { HOME: home, PATH: home, XDG_STATE_HOME: home, INFOMARCHY_SKIP_FLEET:"1" }
+    }).stdout.toString();
+    const save = (key: string, data: any) => writeFileSync(join(dir,key+".json"), JSON.stringify(data), {mode:0o600});
+    save("source", {alias:"dev"});
+    save("desk-cache", {host:"dev",ai:{sessions:[],events:[{reason:"old"}]},service:{source:"dev",success:Date.now()}});
+    save("collection-status", {source:"dev",next:0,success:Date.now()});
+    expect(decodeFrames(invoke())).toMatchObject({host:"dev",service:{failures:1},ai:{events:[]}});
+    expect(decodeFrames(invoke()).service.failures).toBe(1);
+    save("source", {alias:"other"});
+    expect(JSON.parse(invoke())).toMatchObject({type:"error"});
+  });
+
+  test("append-only records resume at complete lines and reset after rotation", () => {
+    const home = mkdtempSync(join(testRoot,"append-"));
+    const path = join(home,"log");
+    const rows = () => JSON.parse(Bun.spawnSync([process.execPath, "-e",
+      'import {historyRows} from "./collector";console.log(JSON.stringify(historyRows(process.env.LOG,"codex")))', "--", "--report"],
+      {cwd:import.meta.dir, env:{HOME:home, XDG_STATE_HOME:home, LOG:path}}).stdout.toString());
+    writeFileSync(path,'{"ts":1,"text":"a"}\n{"ts":2,');
+    expect(rows().map((r:any)=>r.text)).toEqual(["a"]);
+    expect(existsSync(join(home,"infomarchy","codex-rows.json"))).toBe(true);
+    appendFileSync(path,'"text":"b"}\n');
+    expect(rows().map((r:any)=>r.text)).toEqual(["a","b"]);
+    renameSync(path,path+".1");
+    writeFileSync(path,'{"ts":3,"text":"c"}\n');
+    expect(rows().map((r:any)=>r.text)).toEqual(["c"]);
+  });
+  test("SSH accepts aliases only and never authorizes remote billing calls", () => {
+    for (const alias of ["-oProxyCommand", "a b", "evil;echo", "x\n", "host@abc"]) expect(() => sourceCommand(alias, false, true)).toThrow();
+    const argv = sourceCommand("dev-host", true, true);
+    expect(argv).toContain("-oStrictHostKeyChecking=yes");
+    expect(argv.slice(-2)[0]).toBe("dev-host");
+    expect(argv.at(-1)).toContain("--force-refresh");
+    expect(argv.at(-1)).not.toContain("--usage-visible");
+    expect(sourceCommand("", false, true)).toContain("--usage-visible");
+  });
+
+  test("idle reports and consecutive failures back off with a firm ceiling", () => {
+    expect(pollDelay(0, false)).toBeGreaterThan(pollDelay(0, true));
+    expect(pollDelay(1, true)).toBeLessThan(pollDelay(3, true));
+    expect(pollDelay(250, false)).toBe(60000);
+  });
+
+  test("completion history is deduplicated and never infers completion from disappearance", () => {
+    const done = { provider: "codex", session: "s1", project: "project", attention: "done", topic: "private" };
+    const stamp = Date.now();
+    let h = reportHistory(null, [done, {attention:"waiting"}], stamp);
+    h = reportHistory(h, [done], stamp);
+    expect(h.completions).toHaveLength(1);
+    expect(h.samples[0]).toMatchObject({ peak:2, requests:1, completed:1 });
+    expect(JSON.stringify(h)).not.toContain("private");
+    expect(reportHistory(h, [], stamp + 8 * 86400000).completions).toHaveLength(0);
+    expect(taskState({ stale: true, attention: "blocked" })).toBe("blocked");
+    expect(taskState({ stale: true })).toBe("stalled");
+  });
+
+  test("task board reads explicit Codex goals and Claude task status", () => {
+    const dir = mkdtempSync(join(testRoot, "tasks-"));
+    const path = join(dir, "goals.sqlite");
+    const db = new Database(path);
+    db.exec("CREATE TABLE thread_goals(thread_id,objective,status,updated_at_ms); INSERT INTO thread_goals VALUES('thread123','ship','complete',1)");
+    db.close();
+    mkdirSync(join(dir, "thread456"));
+    writeFileSync(join(dir,"thread456","1.json"), JSON.stringify({subject:"build",status:"in_progress"}));
+    expect(recordedTasks(path,dir).map(t => [t.title,t.state])).toEqual([["build","in_progress"],["ship","done"]]);
+  });
+});
+
 describe("desk discovery", () => {
   test("missing shortcuts are distinct from unavailable Hyprland data", () => {
     const hide = { arg: "omarchy-shell infomarchy toggleDashboard" };

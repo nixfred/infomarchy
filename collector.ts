@@ -2642,18 +2642,57 @@ function cnt(prov: string, ts: number) {
   c.total++; if (ts >= todayStart) c.today++; if (ts >= start7) c.week++;
 }
 
+// Cache only redacted records. Rebuild on rotation, truncation, partial
+// records or when the rolling byte window moves past the previous start.
+export function historyRows(path: string, provider: "claude" | "codex") {
+  const file = provider + "-rows.json";
+  let fd = -1;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return [];
+    const key = [path, st.dev, st.ino].join(":");
+    const saved = process.argv.includes("--report") ? readJson(join(STATE_DIR, file)) : null;
+    const start = Math.max(0, st.size - MAX_FILE_BYTES);
+    const reusable = saved?.key === key && Array.isArray(saved.rows) && saved.start === start &&
+      Number.isSafeInteger(saved.end) && saved.end >= start && saved.end <= st.size &&
+      (saved.size < st.size || (saved.size === st.size && saved.mtime === st.mtimeMs));
+    const offset = reusable ? saved.end : start;
+    const rows = reusable ? saved.rows : [];
+    if (offset === st.size) return rows;
+    const buffer = Buffer.alloc(st.size - offset);
+    if (readSync(fd, buffer, 0, buffer.length, offset) !== buffer.length) return [];
+    const end = buffer.lastIndexOf(10) + 1;
+    function append(text: string) {
+      for (const line of text.split("\n")) {
+        if (!line) continue;
+        const e = parseJsonBounded(line, 2048, 12);
+        const ts = provider === "claude" ? Number(e?.timestamp) : Number(e?.ts) * 1000;
+        if (!Number.isFinite(ts) || ts <= 0) continue;
+        rows.push({ ts, session: cleanSessionId(provider === "claude" ? e.sessionId : e.session_id),
+          text: safePrompt(provider === "claude" ? e.display : e.text),
+          project: provider === "claude" ? shortPath(String(e.project || "")) : "" });
+      }
+    }
+    const complete = buffer.subarray(0, end).toString();
+    append(offset === start && start > 0 ? dropPartialFirstLine(complete) : complete);
+    if (process.argv.includes("--report") && rows.length <= 2048 && end > 0) {
+      try { writePrivateStateFile(STATE_DIR, file, JSON.stringify({ key, start, end: offset + end, size: st.size, mtime: st.mtimeMs, rows })); } catch {}
+    }
+    if (end || !start) append(buffer.subarray(end).toString());
+    return rows;
+  } catch { return []; }
+  finally { if (fd >= 0) closeSync(fd); }
+}
+
 function claudeHistory() {
   const p = join(process.env.CLAUDE_CONFIG_DIR || join(HOME, ".claude"), "history.jsonl");
-  const txt = readHistoryTail(p); if (!txt) return { present: false };
-  const lines = txt.split("\n").filter(Boolean);
-  for (const l of lines) {
-    try {
-      const e = parseJsonBounded(l, 2048, 12); const ts = +e?.timestamp; if (!ts) continue;
-      bump(ts, "claude"); cnt("claude", ts);
-      if (plausibleTimestamp(ts)) recent.push({ provider: "claude", ts, project: shortPath(e.project || ""), text: safePrompt(e.display), session: e.sessionId });
-    } catch {}
+  const rows = historyRows(p, "claude");
+  for (const row of rows) {
+    bump(row.ts, "claude"); cnt("claude", row.ts);
+    if (plausibleTimestamp(row.ts)) recent.push({ provider: "claude", ...row });
   }
-  return { present: true, prompts: lines.length };
+  return rows.length ? { present: true, prompts: rows.length } : { present: false };
 }
 // Codex history.jsonl carries no cwd, which left every Codex row on the desk
 // with a blank project and made RESUME open a terminal in $HOME. The working
@@ -2694,14 +2733,12 @@ function codexSessionDirectories(base: string): Map<string, string> {
 function codexHistory() {
   const base = process.env.CODEX_HOME || join(HOME, ".codex");
   if (!existsSync(base)) return { present: false };
-  const hist = readHistoryTail(join(base, "history.jsonl")) || "";
+  const rows = historyRows(join(base, "history.jsonl"), "codex");
   const directories = codexSessionDirectories(base);
-  let prompts = 0;
-  for (const l of hist.split("\n").filter(Boolean)) {
-    try { const e = parseJsonBounded(l, 2048, 12); const ts = (+e?.ts || 0) * 1000; if (!ts) continue; prompts++;
-      bump(ts, "codex"); cnt("codex", ts);
-      if (plausibleTimestamp(ts)) recent.push({ provider: "codex", ts, project: directories.get(cleanSessionId(e.session_id)) || "", text: safePrompt(e.text), session: e.session_id });
-    } catch {}
+  const prompts = rows.length;
+  for (const row of rows) {
+    bump(row.ts, "codex"); cnt("codex", row.ts);
+    if (plausibleTimestamp(row.ts)) recent.push({ ...row, provider: "codex", project: directories.get(row.session) || "" });
   }
   const threads: any[] = [];
   for (const l of (read(join(base, "session_index.jsonl")) || "").split("\n").filter(Boolean)) {
@@ -4632,7 +4669,7 @@ export function prepareSnapshot(value: unknown): { sanitized: any; payload: stri
   let sanitized = sanitizeForUi(value);
   // Optional remote data must never turn a valid local desk into an error frame.
   const overBudget = () => !structureWithinBudget(sanitized, MAX_JSON_NODES, MAX_JSON_DEPTH) || Buffer.byteLength(JSON.stringify(sanitized), "utf8") > MAX_SNAPSHOT_BYTES;
-  for (const optional of ["modelServers", "shortcutHint", "hermesHosts", "remoteRoster"]) {
+  for (const optional of ["modelServers", "shortcutHint", "hermesHosts", "remoteRoster", "tasks"]) {
     if (sanitized?.ai?.[optional] !== undefined && overBudget()) delete sanitized.ai[optional];
   }
   if (!structureWithinBudget(sanitized, MAX_JSON_NODES, MAX_JSON_DEPTH)) throw new Error("snapshot structure exceeded budget");
@@ -4794,30 +4831,230 @@ function demoSnapshot(stamp = Date.now()) {
   };
 }
 
+// A single writer across the overlay, wallpaper and web publisher. Only the
+// local configuration may choose an SSH destination. Never use snapshot.host.
+export function sourceCommand(alias: string, force: boolean, usage: boolean): string[] {
+  const flags = ["--report", "--id", "bg"];
+  if (force) flags.push("--force-refresh");
+  if (!alias) return [process.execPath, import.meta.path, ...flags, ...(usage ? ["--usage-visible"] : [])];
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/.test(alias)) throw new Error("Invalid SSH alias");
+  return ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=4",
+    "-oForwardAgent=no", "-oClearAllForwardings=yes", "--", alias,
+    'cd "$HOME/.config/omarchy/plugins/nixfred.infomarchy" && ' +
+    'PATH="$PATH:$HOME/.bun/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin" INFOMARCHY_SKIP_REFINEMENT=1 bun collector.ts ' + flags.join(" ")];
+}
+
+export function recordedTasks(codex = join(process.env.CODEX_HOME || join(HOME, ".codex"), "goals_1.sqlite"),
+    claude = join(process.env.CLAUDE_CONFIG_DIR || join(HOME, ".claude"), "tasks")) {
+  const tasks: any[] = [];
+  let db: Database | undefined;
+  if (existsSync(codex)) try {
+    db = new Database(codex, { readonly: true });
+    for (const g of db.query("SELECT thread_id, substr(objective,1,512) AS title, status, updated_at_ms FROM thread_goals ORDER BY updated_at_ms DESC LIMIT 60").all() as any[]) {
+      tasks.push({ provider: "codex", session: cleanSessionId(g.thread_id), title: safePrompt(g.title),
+        state: g.status === "complete" ? "done" : g.status, at: Number(g.updated_at_ms) });
+    }
+  } catch {} finally { db?.close(); }
+  const dirs = ls(claude).slice(0, 512).map(id => {
+    try { const s = lstatSync(join(claude, id)); if (s.isDirectory()) return { id, time: s.mtimeMs }; } catch {}
+    return null;
+  }).filter((s): s is { id: string; time: number } => !!s).sort((a,b) => b.time - a.time);
+  for (const { id } of dirs.slice(0, 32)) {
+    for (const file of ls(join(claude, id)).filter(n => /^\d+\.json$/.test(n)).slice(-32)) {
+      const path = join(claude, id, file);
+      const task = parseJsonBounded(read(path, 65536) || "", 1024, 8);
+      if (!task?.subject || !["pending", "in_progress", "completed"].includes(task.status)) continue;
+      try {
+        tasks.push({ provider: "claude", session: cleanSessionId(id), title: safePrompt(task.subject),
+          state: task.status === "completed" ? "done" : task.status, at: lstatSync(path).mtimeMs });
+      } catch {}
+    }
+  }
+  return tasks.sort((a,b) => b.at - a.at).slice(0, 80);
+}
+
+export function taskState(s: any): string {
+  if (s.attention === "done") return "done";
+  if (s.attention === "blocked" || s.attention === "waiting") return s.attention;
+  if (s.stale) return "stalled";
+  return s.busy ? "working" : "idle";
+}
+
+export function reportHistory(previous: any, sessions: any[], stamp: number) {
+  const since = stamp - 7 * 86400000;
+  const samples = (previous?.samples || []).filter((s: any) => s.at >= since).slice(-167);
+  const hour = Math.floor(stamp / 3600000) * 3600000;
+  const bucket = samples.at(-1)?.at === hour ? samples.pop() : { at: hour, peak: 0, requests: 0, completed: 0 };
+  const done = new Set<string>(previous?.done || []);
+  const completions = (previous?.completions || []).filter((s: any) => s.at >= since);
+  const current = [];
+  let waiting = 0;
+  for (const session of sessions) {
+    const state = taskState(session);
+    if (state === "blocked" || state === "waiting") waiting++;
+    if (state !== "done") continue;
+    const id = JSON.stringify([session.provider, session.session || session.pid, session.startedAt]);
+    current.push(id);
+    if (!done.has(id)) {
+      bucket.completed++;
+      completions.unshift({ at: stamp, provider: session.provider, project: session.project });
+      done.add(id);
+    }
+  }
+  bucket.peak = Math.max(bucket.peak, sessions.length);
+  bucket.requests = Math.max(bucket.requests, waiting);
+  samples.push(bucket);
+  return { samples, done: current, completions: completions.slice(0, 100) };
+}
+
+function fetchReport(alias: string) {
+  const command = sourceCommand(alias, FORCE_REFRESH, process.argv.includes("--usage-visible"));
+  const result = Bun.spawnSync(["/usr/bin/timeout", "-k", "1", "20", ...command], {
+    stdin: "ignore", stdout: "pipe", stderr: "ignore", maxBuffer: MAX_SNAPSHOT_BYTES + 1024,
+  });
+  const report = result.exitCode === 0 && result.stdout.length <= MAX_SNAPSHOT_BYTES
+    ? parseJsonBounded(result.stdout.toString()) : null;
+  if (!report?.machine || !Array.isArray(report.ai?.sessions) || !Number.isFinite(report.ts))
+    throw new Error("Collector unavailable");
+  return report;
+}
+
+function sourceConfig(): { alias: string; fleet?: string } {
+  const path = join(STATE_DIR, "source.json");
+  if (!existsSync(path)) return { alias: "" };
+  const config = parseJsonBounded(readRegularFileLimited(path, 4096) || "", 8, 2);
+  if (typeof config?.alias !== "string") throw new Error("Invalid source configuration");
+  sourceCommand(config.alias, false, false);
+  return config;
+}
+
+export function pollDelay(failures: number, active: boolean) {
+  return failures ? Math.min(60000, 4000 * 2 ** Math.min(failures, 4)) : active ? 3500 : 12000;
+}
+
+function sharedReport(fleet: any[]) {
+  const { alias } = sourceConfig();
+  const start = Date.now();
+  const cached = readJson(join(STATE_DIR, "desk-cache.json"));
+  const last = cached?.service?.source === alias ? cached : null;
+  const status = readJson(join(STATE_DIR, "collection-status.json"));
+  const prior = status?.source === alias ? status : null;
+  const store = (file: string, data: any) => {
+    if (!writePrivateStateFile(STATE_DIR, file, JSON.stringify(data))) throw new Error("Cannot save collection");
+  };
+  let report = last;
+  if (FORCE_REFRESH || !prior || start >= prior.next || start < prior.at || (!last && !prior.failures)) {
+    try { report = fetchReport(alias); } catch { report = null; }
+    const at = Date.now();
+    const failures = report ? 0 : (prior?.failures || 0) + 1;
+    const service = { source: alias, at, elapsed: at - start, failures, totalFailures: (prior?.totalFailures || 0) + Number(!report),
+      next: at + pollDelay(failures, !!report?.ai.sessions.length), success: report ? at : prior?.success || 0 };
+    if (report) {
+      const old = readJson(join(STATE_DIR, "work-history.json"));
+      const history = reportHistory(old?.source === alias ? old : null, report.ai.sessions, at);
+      store("work-history.json", { ...history, source: alias });
+      for (const s of report.ai.sessions) s.taskState = taskState(s);
+      report.service = { ...service, samples: history.samples, completions: history.completions };
+      if (alias) {
+        report.ai.shortcutHint = "";
+        report.ai.fleet = fleet;
+        report.ai.remoteRoster = null;
+        for (const row of [...report.ai.sessions, ...(report.ai.recent || [])]) delete row.window;
+      }
+      report = prepareSnapshot(report).sanitized;
+      store("desk-cache.json", report);
+    }
+    store("collection-status.json", service);
+    if (!report) report = last;
+    if (report) Object.assign(report.service, service);
+  } else if (report) Object.assign(report.service, prior);
+  if (!report) return protocolError(alias ? "SSH source " + alias + " unavailable. Check SSH and remote installation." : "Local collection failed");
+  if (report.service.failures) report.ai.events = [];
+  const web = readJson(join(STATE_DIR, "web-status.json"));
+  report.service.viewers = web?.ready && Date.now() - web.viewerAt < 60000 ? Number(web.viewers || 0) : 0;
+  const prepared = prepareSnapshot(report);
+  publishWeb(prepared);
+  return framePreparedPayload(prepared.payload);
+}
+
+async function sharedMain() {
+  const { withStateLock } = await import("./state-lock");
+  if (process.argv.includes("--source")) {
+    const choice = process.argv[process.argv.indexOf("--source") + 1];
+    if (!choice) throw new Error("Expected SSH alias or local");
+    const alias = choice === "local" ? "" : choice;
+    const fleet = process.argv.includes("--fleet") ? process.argv[process.argv.indexOf("--fleet") + 1] : "";
+    if (fleet && (!alias || fleet.length > 2048 || fleetHostsFromEnv({ INFOMARCHY_FLEET_HOSTS: fleet }).length !== fleet.split(",").length))
+      throw new Error("Expected valid SSH aliases");
+    const report = fetchReport(alias);
+    withStateLock(STATE_DIR, "collection.lock", () => {
+      if (!writePrivateStateFile(STATE_DIR, "source.json", JSON.stringify({ alias, fleet }))) throw new Error("Source write failed");
+    });
+    console.log(JSON.stringify({ source: alias || "local", host: report.host, sessions: report.ai.sessions.length }));
+    return;
+  }
+  const config = sourceConfig();
+  if (config.fleet) process.env.INFOMARCHY_FLEET_HOSTS = config.fleet;
+  const fleet = config.alias && fleetEnabled() ? await fleetActivity() : [];
+  await emit(withStateLock(STATE_DIR, "collection.lock", () => sharedReport(fleet)));
+}
+
+function publishWeb(prepared: ReturnType<typeof prepareSnapshot>) {
+  const webCfg = parseJsonBounded(readRegularFileLimited(join(STATE_DIR, "web.json"), 8192) || "", 8192, 12);
+  const webListening = !!(webCfg && typeof webCfg === "object" && (
+    webCfg.listening === true
+    || (webCfg.listening !== false && (typeof webCfg.token === "string" || (Array.isArray(webCfg.tokens) && webCfg.tokens.length)))
+  ));
+  if (webListening) {
+    // Only the desktop receives peer IPs, even in the private web cache.
+    const watched = prepared.sanitized.ai?.modelServers;
+    for (const server of watched || []) if (server.peers) delete server.peers.addresses;
+    const webPayload = watched ? JSON.stringify(prepared.sanitized) : prepared.payload;
+    writePrivateStateFile(STATE_DIR, "web-snapshot.json", webPayload);
+  }
+}
+
 async function runCollector() {
   if (process.argv.includes("--demo")) {
     await emit(frameSnapshot(demoSnapshot()));
     return;
   }
-  // Asked by another machine's desk over SSH (see fleet-sessions.ts). Only the
-  // session scan runs: no machine telemetry, no network checks, no Ollama, no
-  // GitHub/Gitea, no history walk — the caller wants presence and attention,
+  // Asked by another machine's desk over SSH (see fleet-sessions.ts).
+  // The optional metrics flag adds load, memory and model inventory. No
+  // GitHub/Gitea or history walk. The caller wants presence and attention,
   // and a probe that costs a full tick on every remote host is one nobody can
   // afford to leave on. One line of JSON, bounded, no framing.
   if (process.argv.includes("--fleet-sessions")) {
     const sessions = await liveSessions(scanProcs(), { light: true });
     attachStaleness(sessions, Date.now(), { skipStale: true });
-    await emit(fleetSessionsPayload(sessions) + "\n");
+    const metrics = process.argv.includes("--metrics") ? {
+      memory: Math.round(mem().pct || 0), load: cpu().load[0],
+      models: ((await ollamaState()) as any)?.models?.map((model: any) => model.name) || [],
+    } : undefined;
+    await emit(fleetSessionsPayload(sessions, metrics) + "\n");
     return;
+  }
+  const phaseStart = performance.now();
+  const probes: Record<string, { ms: number; failures: number }> = {};
+  async function measure<T>(key: string, check: () => T | Promise<T>) {
+    const start = performance.now();
+    const value: any = await check();
+    const failed = value?.ok === false || ["unavailable", "stale", "unauthenticated"].includes(value?.state)
+      || (key === "fleet" && value.some((row: any) => !row.ok)) || (key === "ollama" && value?.present && !value.up);
+    probes[key] = { ms: Math.round(performance.now() - start), failures: Number(prev.probes?.[key]?.failures || 0) + Number(!!failed) };
+    return value as T;
   }
   const pids = scanProcs();
   const [cpuS, memS, diskS, netS, pingS, gpuS, sessions, ollama, externalIpS, github, gitea, containers, fleet, hermesUsage, hermesHosts, modelServers, binds] = await Promise.all([
-    Promise.resolve(cpu()), Promise.resolve(mem()), disk(), net(), ping(), gpu(), liveSessions(pids), ollamaState(), externalIp(), githubActivity(), giteaActivity(), containerState(), fleetActivity(), hermesUsageActivity(), hermesHostsActivity(),
+    Promise.resolve(cpu()), Promise.resolve(mem()), disk(), net(), measure("network", ping), gpu(), measure("sessions", () => liveSessions(pids)),
+    measure("ollama", ollamaState), externalIp(), measure("github", githubActivity), measure("gitea", giteaActivity),
+    containerState(), measure("fleet", fleetActivity), hermesUsageActivity(), hermesHostsActivity(),
     modelServerState(process.env.INFOMARCHY_MODEL_SERVERS || ""),
     run(["hyprctl", "binds", "-j"], 600),
     grokBillingAllowed() ? refreshGrokBilling() : undefined,
     claudeRefreshAllowed() ? refreshClaudeAuthIfNeeded() : undefined,
   ]);
+  const probesMs = Math.round(performance.now() - phaseStart);
   const claude = claudeHistory(), codex = codexHistory(), grok = grokHistory(), grokBot = grokBotHistory(), opencode = opencodeHistory(), pi = piHistory(), omp = piHistory(join(HOME, ".omp", "agent", "sessions"), "omp"), muse = museHistory(), hermes = hermesHistory(), kimi = kimiHistory(), cursor = cursorHistory();
   // Same priority as grok's own fallback below: a real cache (Omarchy's own
   // agents plugin) always wins over what we can read ourselves.
@@ -4856,6 +5093,7 @@ async function runCollector() {
       workspaces: workspaceGroups(sessions),
       attention: sessions.filter((s: any) => s.attention),
       events: notificationState.events,
+      ...(process.argv.includes("--report") ? { tasks: recordedTasks(), probes, probesMs, historyMs: Math.round(performance.now() - phaseStart) - probesMs } : {}),
       collisions: repoCollisions(sessions),
       counts, providers: { claude, codex, grok, grokBot, opencode, pi, omp, muse, hermes, kimi, cursor, ollama }, usage,
       usageDays: heatDays.map(localDayKey),
@@ -4871,24 +5109,13 @@ async function runCollector() {
   };
 
   const prepared = prepareSnapshot(snapshot);
-  const webCfg = parseJsonBounded(readRegularFileLimited(join(STATE_DIR, "web.json"), 8192) || "", 8192, 12);
-  const webListening = !!(webCfg && typeof webCfg === "object" && (
-    webCfg.listening === true
-    || (webCfg.listening !== false && (typeof webCfg.token === "string" || (Array.isArray(webCfg.tokens) && webCfg.tokens.length)))
-  ));
-  if (webListening) {
-    // Only the desktop receives peer IPs, even in the private web cache.
-    const watched = prepared.sanitized.ai?.modelServers;
-    for (const server of watched || []) if (server.peers) delete server.peers.addresses;
-    const webPayload = watched ? JSON.stringify(prepared.sanitized) : prepared.payload;
-    writePrivateStateFile(STATE_DIR, "web-snapshot.json", webPayload);
-  }
+  if (!process.argv.includes("--report")) publishWeb(prepared);
   try {
     writePrivateStateFile(STATE_DIR, basename(PREV_FILE), JSON.stringify({
       ts: now,
       cpu: { ...cpuS._raw, pct: cpuS.pct },
       net: { dev: netS.dev, rx: netS.rx, tx: netS.tx, rxRate: netS.rxRate, txRate: netS.txRate },
-      agents: currentAgentRaw,
+      probes, agents: currentAgentRaw,
       externalIp: externalIpS,
       ciByRepo: currentCiByRepo,
       opencodeTotals: currentOpencodeTotals,
@@ -4896,7 +5123,7 @@ async function runCollector() {
       sessionNotifications: notificationState.tracked,
     }));
   } catch {}
-  await emit(framePreparedPayload(prepared.payload));
+  await emit(process.argv.includes("--report") ? prepared.payload : framePreparedPayload(prepared.payload));
 }
 
 // process.stdout.write() is asynchronous in Bun. Exiting right after it
@@ -4917,6 +5144,28 @@ if (import.meta.main) {
   }
   if (process.argv.includes("--refresh-git")) {
     try { await gitWorkerMain(); } catch {}
+    process.exit(0);
+  }
+  if (process.argv.includes("--doctor")) {
+    const { alias, fleet } = sourceConfig();
+    const state = readJson(join(STATE_DIR, "collection-status.json"));
+    const cached = readJson(join(STATE_DIR, "desk-cache.json"));
+    const current = state?.source === alias && cached?.service?.source === alias;
+    const ageSeconds = current ? Math.round((Date.now() - state.success) / 1000) : null;
+    const healthy = current && !state.failures && ageSeconds !== null && ageSeconds >= 0 && ageSeconds <= 45;
+    console.log(JSON.stringify({ source: alias || "local", fleet, healthy, ageSeconds, bun: Bun.version,
+      missing: ["flock", "timeout", ...(alias ? ["ssh"] : [])].filter(tool => !Bun.which(tool)),
+      host: current ? cached.host : null, sessions: current ? cached.ai.sessions.length : 0, failures: state?.failures || 0,
+      probes: current ? cached.ai.probes : {}, peers: current ? (cached.ai.fleet || []).map((r: any) =>
+        ({ host: r.host, up: r.ok, sessions: r.sessions?.length, needsYou: r.needsYou, models: r.metrics?.models?.length })) : [] }));
+    process.exit(healthy ? 0 : 1);
+  }
+  if (process.argv.includes("--shared") || process.argv.includes("--source")) {
+    try { await sharedMain(); }
+    catch {
+      if (process.argv.includes("--source")) { console.error("Source check failed. Verify SSH, Bun and the plugin checkout."); process.exit(1); }
+      await emit(protocolError("Shared collection failed. Check source configuration and state directory."));
+    }
     process.exit(0);
   }
   try { await runCollector(); }

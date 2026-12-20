@@ -4,6 +4,15 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { patchDashboard } from "./dashboard-state";
 
+test("layout slots only accept display preferences and presentation enforces privacy", () => {
+  const dir = mkdtempSync(join(root, "layouts-"));
+  expect(patchDashboard(dir, { layout1: { skin: "midnight", sections: { usage: true }, cardSizes: { needs: 120 } } })).toBe(true);
+  for (const layout1 of [{ webEnabled:true }, {privacyMode:false}, { cardSizes:{usage:900} }, { density: "huge" },{ layout1:{} }])
+    expect(patchDashboard(dir, { layout1 })).toBe(false);
+  expect(patchDashboard(dir, { presenting:true, privacyMode:false })).toBe(true);
+  expect(JSON.parse(readFileSync(join(dir,"dashboard.json"),"utf8")).privacyMode).toBe(true);
+});
+
 const root = mkdtempSync(join(tmpdir(), "infomarchy-mutations-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const envFor = (dir: string) => ({ ...process.env, XDG_STATE_HOME: dir });
@@ -222,6 +231,7 @@ test("every setting InfoSettings loads is one the patch writer accepts, and no c
   const apply = settings.slice(settings.indexOf("function applyConfig("), settings.indexOf("ready = true", settings.indexOf("function applyConfig(")));
   const keys = [...new Set([...apply.matchAll(/parsed\.([a-zA-Z]+)/g)].map(m => m[1]))];
   const samples: Record<string, unknown> = {
+    skin: "forest", density: "compact", cardSizes: { usage: 120 }, presenting: false,
     sections: { usage: false }, webSections: { usage: false }, attentionMuted: { "claude:1": -1 },
     pinnedPrompts: { "claude:s:1": true }, seenChanges: { "/repo": "abc" }, notificationEvents: { "claude:1": Date.now() },
     notificationProviders: { claude: true }, sessionGroups: { "grok-bot": true },

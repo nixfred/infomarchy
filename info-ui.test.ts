@@ -1257,7 +1257,7 @@ describe("collector command", () => {
   });
 
   test("a hard refresh adds --force-refresh outside demo mode", () => {
-    expect(build({})).toEqual(["bun", "/p/collector.ts", "--id", "bg"]);
+    expect(build({})).toEqual(["bun", "/p/collector.ts", "--id", "bg", "--shared"]);
     expect(build({ forceRefreshArmed: true })).toContain("--force-refresh");
   });
 
@@ -1483,7 +1483,7 @@ describe("E4-02: InfoModel.canResume matches resume-session.ts RESUME_COMMANDS",
     const canResumeSrc = model.match(/function canResume\(provider, sessionId\) \{[\s\S]*?\n  \}/)![0];
     const supported = JSON.parse(canResumeSrc.match(/var supported = (\[[^\]]+\])/)![1]) as string[];
     expect([...supported].sort()).toEqual([...resumeKeys].sort());
-    const canResume = Function(`return (${canResumeSrc})`)();
+    const canResume = Function("root", `return (${canResumeSrc})`)({ remoteSource: false });
     for (const provider of resumeKeys) {
       expect(canResume(provider, "sess_12345678"), provider).toBe(true);
       expect(resumeMod.resumeAgentCommand(provider, "sess_12345678"), provider).not.toBeNull();
@@ -1549,7 +1549,7 @@ describe("E4-06: overlay focus restoration, ESC order, modal backdrops, mutual e
     expect(view).toContain("onSettingsOpenChanged: if (settingsOpen) { aboutOpen = false; inspectedSession = null; selectedPrompt = null }");
     expect(view).toContain("onInspectedSessionChanged: if (inspectedSession) { settingsOpen = false; aboutOpen = false; selectedPrompt = null }");
     expect(view).toContain("onSelectedPromptChanged: if (selectedPrompt) { settingsOpen = false; aboutOpen = false; inspectedSession = null }");
-    expect(view).toContain("readonly property bool modalOpen: settingsOpen || aboutOpen || !!liveInspectedSession || !!selectedPrompt");
+    expect(view).toContain("readonly property bool modalOpen: workOpen || settingsOpen || aboutOpen || !!liveInspectedSession || !!selectedPrompt");
     expect(view).toContain("visible: sessionInspector.visible && view.interactive");
     expect(view).toContain("visible: promptDrawer.visible && view.interactive");
     expect(view).toContain("id: sessionInspector\n    z: 101");

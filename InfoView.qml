@@ -15,6 +15,38 @@ Item {
   required property InfoSettings settings
   property bool interactive: true
   property bool aboutOpen: false
+  property bool workOpen: false
+  property string previewSkin: ""
+  onWorkOpenChanged: if (!workOpen) previewSkin = ""
+  readonly property string skin: previewSkin || settings.skin
+  readonly property color skinBackground: skin === "midnight" ? "#09162f" : skin === "graphite" ? "#23242b" : skin === "forest" ? "#082823" : desk.themeBackground
+  readonly property real density: settings.density === "compact" ? 0.65 : settings.density === "expanded" ? 1.35 : 1
+  readonly property var service: snap.service || ({})
+  property double clockMs: Date.now()
+  Timer { interval: 2000; repeat: true; running: view.visible; onTriggered: view.clockMs = Date.now() }
+  readonly property int ageSeconds: Math.max(0, Math.floor((clockMs - Number(service.success || snap.ts || clockMs)) / 1000))
+  readonly property bool staleReport: !!desk.error || !!service.failures || ageSeconds > 45
+  readonly property string sourceLabel: privacyMode ? (service.source ? "SSH" : "LOCAL") : String(service.source || snap.host || "LOCAL").toUpperCase()
+  readonly property string healthText: (!desk.ready ? "Connecting" : staleReport ? "STALE" : "Live") + "   ·   " + ageSeconds + "s ago   ·   " + Number(service.elapsed || 0) + " ms"
+  readonly property string integrationSummary: {
+    var providers = ai.providers || {}
+    return ["claude","codex","hermes","ollama"].map(function(key) {
+      var provider = providers[key] || {}
+      return key.toUpperCase() + " " + (key === "ollama" ? (provider.up ? "online" : "not reachable") : provider.present ? "detected" : "no history")
+    }).join("    ·    ") + "    ·    GITHUB " + ((ai.github || {}).state || "not configured")
+  }
+  function fleetSummary(row) {
+    var stats = row.metrics || {}
+    if (!row.ok) return "Unreachable"
+    var agents = (row.providers || []).map(function(p) { return p.provider + " " + p.count }).join(", ")
+    if (!row.sessions) return (agents || "No agents detected") + "    ·    process counts only"
+    return row.sessions.length + " sessions    " + (row.needsYou || 0) + " waiting    " +
+      (stats.models ? "RAM " + stats.memory + "%    load " + stats.load + "    " + stats.models.join(", ") : "")
+  }
+  function diagnostics() {
+    return JSON.stringify({ version: desk.version, remote: !!service.source, ageSeconds: ageSeconds,
+      elapsedMs: service.elapsed, failures: service.failures, probes: ai.probes, webReady: settings.webReady, integrations: integrationSummary })
+  }
   property bool settingsOpen: false
   // The background layer is created with WlrKeyboardFocus.None, so a text
   // field there can never receive keystrokes. The host sets this false and
@@ -68,8 +100,9 @@ Item {
   onSettingsOpenChanged: if (settingsOpen) { aboutOpen = false; inspectedSession = null; selectedPrompt = null }
   onInspectedSessionChanged: if (inspectedSession) { settingsOpen = false; aboutOpen = false; selectedPrompt = null }
   onSelectedPromptChanged: if (selectedPrompt) { settingsOpen = false; aboutOpen = false; inspectedSession = null }
-  readonly property bool modalOpen: settingsOpen || aboutOpen || !!liveInspectedSession || !!selectedPrompt
+  readonly property bool modalOpen: workOpen || settingsOpen || aboutOpen || !!liveInspectedSession || !!selectedPrompt
   function closeModals() {
+    workOpen = false
     settingsOpen = false
     aboutOpen = false
     inspectedSession = null
@@ -412,12 +445,14 @@ Item {
   // Columns are fractions of the view, never constants: a fixed right column
   // wider than the space left of the screen edge ran clean off the desk.
   readonly property int rightColumnWidth: Math.round(Math.max(300, Math.min(0.28 * width, 560)))
-  readonly property int pad: Style.spacing.xl
-  readonly property int gap: Style.spacing.lg
+  readonly property int pad: Math.round(Style.spacing.xl * density)
+  readonly property int gap: Math.round(Style.spacing.lg * density)
   // Layout instrumentation — `omarchy-shell infomarchy geometry`. Widths the
   // layout actually settled on; read these before touching any constant.
   function geometryReport(): string {
     return JSON.stringify({
+      source: service.source || "", reportHost: snap.host || "", sessionCount: allSessions.length, fleetCount: fleet.length, ageSeconds: ageSeconds,
+      failures: service.failures || 0, stale: staleReport, lastSuccess: service.success || 0,
       view: width, gap: gap, pad: pad, fontScale: Style.fontScale,
       deskFontPercent: settings.deskFontPercent, cardTransparency: settings.cardTransparency,
       brightText: settings.brightText, captionPixels: deskFont.caption,
@@ -442,7 +477,7 @@ Item {
     body: Math.round(Style.font.body * deskScale),
     subtitle: Math.round(Style.font.subtitle * deskScale)
   })
-  readonly property color cardBg: Util.alpha(view.desk.themeBackground, 1 - transparencySlider.percent / 100)
+  readonly property color cardBg: Util.alpha(view.skinBackground, 1 - transparencySlider.percent / 100)
   readonly property color cardBorder: Util.alpha(view.desk.themeForeground, 0.14)
   readonly property color textDim: Util.alpha(view.desk.themeForeground, settings.brightText ? 1 : 0.62)
   readonly property color textFaint: Util.alpha(view.desk.themeForeground, settings.brightText ? 1 : 0.38)
@@ -912,6 +947,8 @@ Item {
     property string title: ""
     property string hint: ""
     property string moveId: ""
+    property string sizeId: moveId
+    readonly property real zoom: [80,120,140].indexOf(view.settings.cardSizes[sizeId]) >= 0 ? view.settings.cardSizes[sizeId] / 100 : 1
     property string moveGroup: "right"
     property string dragAxis: "vertical"
     property bool draggable: false
@@ -946,13 +983,17 @@ Item {
       border.color: card.glowTone
       opacity: card.glow && card.visible ? view.wave(2400, 0.12, 0.42) : 0.42
     }
-    implicitHeight: col.implicitHeight + view.pad * 2
+    implicitHeight: col.implicitHeight * card.zoom + view.pad * 2
     // Swallow clicks on card chrome so the overlay's click-outside-to-close
     // only fires on the real backdrop.
     MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onClicked: function(m) { m.accepted = true } }
     ColumnLayout {
       id: col
-      anchors { fill: parent; margins: view.pad }
+      x: view.pad; y: view.pad
+      width: Math.max(0, card.width - 2 * view.pad) / card.zoom
+      height: Math.max(0, card.height - 2 * view.pad) / card.zoom
+      scale: card.zoom
+      transformOrigin: Item.TopLeft
       spacing: Style.spacing.md
       Item {
         id: cardHeader
@@ -1302,6 +1343,249 @@ Item {
     PlainText { id: tl; anchors.centerIn: parent; width: Math.max(0, parent.width - Style.spacing.md * 2); text: parent.text; color: tone; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true; elide: Text.ElideRight }
   }
 
+  component WorkButton: Tag {
+    signal chosen()
+    tone: view.desk.themeForeground
+    opacity: enabled ? (hit.containsMouse ? 1 : 0.87) : 0.35
+    MouseArea {
+      id: hit
+      anchors.fill: parent
+      cursorShape: Qt.PointingHandCursor
+      hoverEnabled: true
+      onClicked: parent.chosen()
+    }
+  }
+  component WorkText: PlainText {
+    color: view.desk.themeForeground
+    font.family: view.mono
+    font.pixelSize: Style.font.bodySmall
+    elide: Text.ElideRight
+    Layout.minimumWidth: 0
+  }
+  MouseArea {
+    z: 119
+    anchors.fill: parent
+    visible: view.workOpen
+    acceptedButtons: Qt.AllButtons
+    onClicked: view.workOpen = false
+  }
+  Rectangle {
+    id: workPanel
+    objectName: "workPanel"
+    z: 120
+    visible: view.workOpen && !view.settings.presenting
+    anchors.centerIn: parent
+    width: Math.min(parent.width - 4 * view.gap, 1220 * Style.fontScale)
+    height: Math.min(parent.height - 4 * view.gap, 650 * Style.fontScale)
+    color: view.skinBackground
+    border.color: view.desk.cyan
+    radius: view.radius
+    property string tab: "Live"
+    property int slot: 1
+    readonly property string profile: "layout" + slot
+    readonly property var samples: view.service.samples || []
+    readonly property real peak: (samples || []).reduce(function(n,s) { return Math.max(n,s.peak) }, 1)
+    readonly property var today: new Date(view.clockMs).setHours(0,0,0,0)
+    readonly property var done: (view.service.completions || []).filter(function(c) { return c.at >= workPanel.today })
+    readonly property var rows: {
+      var list = view.allSessions
+      if (tab === "Tasks") return view.ai.tasks || []
+      if (tab === "Completed") return done
+      if (tab === "Projects") return view.ai.projects || []
+      if (tab === "Fleet") return view.fleet
+      if (tab === "Waiting") return list.filter(function(s) { return s.attention === "waiting" || s.attention === "blocked" })
+      if (tab === "Stalled") return list.filter(function(s) { return s.stale })
+      if (tab === "History") return samples.slice().reverse().map(function(bucket) {
+        return { state: "hourly", at: bucket.at, title: bucket.peak + " peak sessions    ·    " + bucket.requests + " peak requests    ·    " + bucket.completed + " completions" }
+      })
+      return list
+    }
+    MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
+    ColumnLayout {
+      anchors { fill: parent; margins: Style.spacing.xl }
+      spacing: Style.spacing.md
+      RowLayout {
+        Layout.fillWidth: true
+        spacing: Style.spacing.xl
+        WorkText { text: "WORK   /   " + view.sourceLabel; font.bold: true; color: view.desk.cyan }
+        WorkText { Layout.fillWidth: true; text: view.healthText; color: view.staleReport ? view.desk.red : view.desk.green }
+        WorkButton { text: "RETRY"; onChosen: view.desk.hardRefresh() }
+        WorkButton { text: "COPY DIAGNOSTICS"; onChosen: view.desk.copyText(view.diagnostics()) }
+        WorkButton { text: "PRESENT"; onChosen: { view.closeModals(); view.settings.present(true) } }
+        WorkButton { text: "CLOSE"; onChosen: view.workOpen = false }
+      }
+      WorkText {
+        Layout.fillWidth: true
+        text: "PROBES " + (view.ai.probesMs || 0) + " ms    HISTORY " + (view.ai.historyMs || 0) + " ms    FAILURES " + (view.service.totalFailures || 0)
+          + "    WEB " + (!view.settings.webEnabled ? "off" : view.settings.webReady ? "ready" : view.settings.webStatusText || "starting")
+          + "    ACTIVE LINKS " + (view.service.viewers || 0) + "    " + (view.desk.error || "")
+      }
+      WorkText { Layout.fillWidth: true; color: view.textDim; text: view.integrationSummary }
+      WorkText {
+        Layout.fillWidth: true
+        color: view.textDim
+        text: Object.keys(view.ai.probes || {}).map(function(key) {
+          var probe = view.ai.probes[key]
+          return key + " " + probe.ms + "ms" + (probe.failures ? " (" + probe.failures + " failed)" : "")
+        }).join("   ·   ")
+      }
+      RowLayout {
+        Layout.fillWidth: true
+        Repeater {
+          model: ["Live", "Waiting", "Stalled", "Tasks", "Completed", "Projects", "Fleet", "History", "Layout"]
+          delegate: WorkButton {
+            required property string modelData
+            text: modelData.toUpperCase()
+            tone: modelData === workPanel.tab ? view.desk.cyan : view.desk.themeForeground
+            onChosen: workPanel.tab = modelData
+          }
+        }
+      }
+      Rectangle { Layout.fillWidth: true; height: 1; color: view.cardBorder }
+      Item {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        visible: workPanel.tab !== "Layout"
+        ListView {
+          anchors.fill: parent
+          clip: true
+          model: workPanel.rows
+          spacing: 2
+          delegate: Rectangle {
+            id: taskRow
+            required property var modelData
+            required property int index
+            width: ListView.view.width
+            height: Style.font.body * 2
+            readonly property var entry: modelData
+            readonly property string state: workPanel.tab === "Fleet" ? (entry.ok ? "online" : "offline")
+              : workPanel.tab === "Completed" ? "done" : String(entry.taskState || entry.state || entry.status || entry.branch || (entry.pid ? entry.attention || (entry.busy ? "working" : "idle") : "project"))
+            readonly property var target: entry.pid ? entry : view.allSessions.find(function(s) {
+              return (entry.session && entry.session === s.session) || (entry.repoRoot && entry.repoRoot === s.repoRoot)
+            })
+            color: taskHit.containsMouse ? view.cardBorder : Util.alpha(view.desk.themeForeground, index % 2 ? 0.07 : 0.03)
+            RowLayout {
+              anchors { fill: parent; leftMargin: view.gap; rightMargin: view.gap }
+              WorkText { Layout.preferredWidth: 128 * Style.fontScale; text: taskRow.state.toUpperCase()
+                color: ["blocked","waiting","stalled","offline"].indexOf(taskRow.state) >= 0 ? view.desk.yellow : view.desk.green }
+              WorkText { Layout.preferredWidth: 105 * Style.fontScale; text: String(taskRow.entry.provider || taskRow.entry.label || taskRow.entry.host || "") }
+              WorkText {
+                Layout.fillWidth: true
+                text: view.privacyMode ? "Details hidden" : workPanel.tab === "Fleet" ? view.fleetSummary(taskRow.entry)
+                  : [taskRow.entry.project || taskRow.entry.repoRoot || taskRow.entry.name, taskRow.entry.title || taskRow.entry.topic || taskRow.entry.attentionReason].filter(Boolean).join("   ·   ")
+              }
+              WorkText { text: taskRow.entry.at ? view.desk.ago(taskRow.entry.at) : taskRow.target ? "OPEN  ›" : "" }
+            }
+            MouseArea {
+              id: taskHit
+              anchors.fill: parent
+              enabled: !!taskRow.target
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                view.workOpen = false
+                if (view.desk.focusSession(taskRow.target)) view.navigated()
+                else view.inspectedSession = taskRow.target
+              }
+            }
+          }
+        }
+        WorkText {
+          anchors.centerIn: parent
+          visible: !workPanel.rows.length
+          text: workPanel.tab === "Tasks" ? "No recorded Claude tasks or Codex goals" : workPanel.tab === "Fleet" ? "Add trusted SSH aliases with INFOMARCHY_FLEET_HOSTS" : "No matching work"
+        }
+      }
+      ColumnLayout {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        visible: workPanel.tab === "Layout"
+        spacing: Style.spacing.lg
+        RowLayout {
+          WorkText { text: "SKIN    " }
+          Repeater {
+            model: ["theme", "midnight", "graphite", "forest"]
+            delegate: WorkButton {
+              required property string modelData
+              text: (view.settings.skin === modelData ? "● " : "") + modelData.toUpperCase()
+              HoverHandler { onHoveredChanged: view.previewSkin = hovered ? parent.modelData : "" }
+              onChosen: view.settings.setLook("skin", modelData)
+            }
+          }
+          WorkText { text: "    DENSITY    " }
+          Repeater {
+            model: ["compact", "comfortable", "expanded"]
+            delegate: WorkButton {
+              required property string modelData
+              text: (view.settings.density === modelData ? "● " : "") + modelData.toUpperCase()
+              onChosen: view.settings.setLook("density", modelData)
+            }
+          }
+        }
+        WorkText { text: "CARD SIZE   /   Click a card to cycle 80%, 100%, 120%, 140%" }
+        GridLayout {
+          columns: 4
+          Layout.fillWidth: true
+          Repeater {
+            model: view.settings.definitions
+            delegate: WorkButton {
+              required property var modelData
+              Layout.fillWidth: true
+              text: modelData.label + "   " + (view.settings.cardSizes[modelData.id] || 100) + "%"
+              onChosen: view.settings.resizeCard(modelData.id)
+            }
+          }
+        }
+        RowLayout {
+          WorkText { text: "PROFILE    " }
+          Repeater {
+            model: 3
+            delegate: WorkButton {
+              required property int index
+              text: (workPanel.slot === index + 1 ? "● " : "") + (index + 1)
+              onChosen: workPanel.slot = index + 1
+            }
+          }
+          WorkButton { text: "SAVE LAYOUT"; onChosen: view.settings.saveLayout(workPanel.profile) }
+          WorkButton { text: "APPLY"; enabled: !!view.settings.profiles[workPanel.profile]; onChosen: view.settings.loadLayout(workPanel.profile) }
+          WorkButton { text: "RESET DISPLAY"; onChosen: view.settings.resetDisplay() }
+        }
+        Item { Layout.fillHeight: true }
+      }
+      WorkText { text: "HOURLY PEAK SESSIONS   /   LAST 7 DAYS     ·     " + workPanel.done.length + " OBSERVED COMPLETIONS TODAY" }
+      Row {
+        Layout.fillWidth: true
+        Layout.preferredHeight: 38 * Style.fontScale
+        spacing: 1
+        Repeater {
+          model: workPanel.samples
+          delegate: Rectangle {
+            required property var modelData
+            width: Math.max(1, parent.width / Math.max(1, workPanel.samples.length) - 1)
+            height: Math.max(2, parent.height * modelData.peak / workPanel.peak)
+            y: parent.height - height
+            color: modelData.requests ? view.desk.yellow : view.desk.cyan
+          }
+        }
+      }
+      WorkText { Layout.fillWidth: true; color: view.textDim; text: "Yellow marks hours with requests.   ·   Click a live row to focus its terminal or inspect it.   ·   SSH source setup is in the installation guide." }
+    }
+  }
+  Rectangle {
+    anchors.fill: parent
+    visible: view.settings.presenting
+    z: 999
+    color: view.skinBackground
+    MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
+    Column {
+      anchors.centerIn: parent
+      spacing: Style.spacing.xl
+      WorkText { text: "PRESENTATION   /   INFOMARCHY"; color: view.desk.cyan; font.bold: true }
+      WorkText { text: view.allSessions.length + " sessions    ·    " + (view.ai.attention || []).length + " requests    ·    " + (view.ai.projects || []).length + " projects"; font.pixelSize: Style.font.subtitle }
+      WorkButton { text: "END PRESENTATION   ·   KEEP PRIVACY ON"; onChosen: view.settings.present(false) }
+    }
+  }
+
   component PowerToggle: Item {
     id: tog
     property bool lit: false
@@ -1444,6 +1728,7 @@ Item {
         Flow {
           id: moduleStrip
           width: parent.width
+          WorkButton { text: "WORK  /  " + view.sourceLabel + (view.staleReport ? "  STALE" : ""); tone: view.staleReport ? view.desk.red : view.desk.cyan; onChosen: view.workOpen = true }
           spacing: Style.spacing.sm
           Tag {
             text: view.desk.hardRefreshing ? "HARD REFRESH …" : "HARD REFRESH"
@@ -1515,6 +1800,7 @@ Item {
       // App processes belong to systemd and survive either dashboard surface.
       Card {
         Layout.fillWidth: true
+        sizeId: "apps"
         visible: view.sectionEnabled("apps")
         title: "APPS"
         hint: "Local development · fixed ports · shared across tasks"
@@ -1546,8 +1832,9 @@ Item {
         // ---- live sessions ----
         Card {
           Layout.fillWidth: true
+          sizeId: "sessions"
           visible: view.sectionEnabled("sessions")
-          title: "LIVE AI SESSIONS"
+          title: "LIVE AI SESSIONS" + (view.service.source ? "  /  " + view.sourceLabel : "")
           // Under a project filter `sessions` is a subset, so reporting its
           // length alone told the desk "1 running" while 24 were. A dashboard
           // that miscounts the machine because of its own view state is worse
@@ -1626,7 +1913,7 @@ Item {
                 opacity: (sc.modelData.hosts || []).some(function(h) { return h && h.kind === "background" }) ? 0.72 : 1
                 color: hover.containsMouse ? Util.alpha(tone, 0.16) : Util.alpha(tone, 0.08)
                 border.color: view.keyboardSessionIndex === index ? tone : Util.alpha(tone, hover.containsMouse ? 0.9 : 0.45); border.width: view.keyboardSessionIndex === index ? 2 : 1; radius: view.radius
-                readonly property bool canPreview: view.previewsEnabled && !view.privacyMode
+                readonly property bool canPreview: view.previewsEnabled && !view.privacyMode && !view.desk.remoteSource
                 Image { anchors.fill: parent; visible: hover.containsMouse && sc.canPreview && sc.previewSource !== ""; source: sc.previewSource; fillMode: Image.PreserveAspectCrop; opacity: 0.28 }
                 Timer { interval: 600; running: hover.containsMouse && sc.canPreview && sc.previewSource === "" && !!(sc.modelData.window && sc.modelData.window.address); onTriggered: if (!previewProc.running) previewProc.running = true }
                 Process {
@@ -2099,6 +2386,7 @@ Item {
             Layout.minimumWidth: 0
             visible: view.sectionEnabled("activity")
             title: "ACTIVITY · LAST 7 DAYS"
+            sizeId: "activity"
             hint: {
               var c = view.ai.counts || {}; var parts = []
               for (var k in c) parts.push(view.desk.providerLabel(k) + " " + c[k].today + "/" + c[k].week)
@@ -2127,6 +2415,7 @@ Item {
             Layout.minimumWidth: 0
             visible: view.sectionEnabled("github")
             title: "GITHUB · LAST 7 DAYS"
+            sizeId: "github"
             hint: view.githubHint()
             HeatPanel {
               cells: view.github.cells || []
@@ -2158,6 +2447,7 @@ Item {
             Layout.minimumWidth: 0
             visible: view.sectionEnabled("gitea")
             title: "GITEA · LAST 7 DAYS"
+            sizeId: "gitea"
             hint: view.giteaHint()
             HeatPanel {
               cells: view.gitea.cells || []
@@ -2189,6 +2479,7 @@ Item {
           Layout.fillWidth: true
           Layout.fillHeight: true
           Layout.minimumHeight: Math.round(150 * Style.fontScale)
+          sizeId: "recent"
           visible: view.sectionEnabled("recent")
           title: "RECENT TASKS · WHAT GOT ASKED"
           hint: view.promptSearch ? (view.visibleRecentTasks.length + " matches") : view.activityFilterActive ? ("filtered · " + view.visibleRecentTasks.length + " shown") : "80 loaded · wheel anywhere · drag scrollbar"

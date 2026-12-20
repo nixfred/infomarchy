@@ -114,7 +114,7 @@ Scope {
         focus: panel.overlayOpened
         // Esc closes one drawer/modal at a time before closing the overlay:
         // prompt drawer -> session inspector -> settings -> about -> overlay.
-        Keys.onEscapePressed: { if (infoView.selectedPrompt) infoView.selectedPrompt = null; else if (infoView.liveInspectedSession) infoView.inspectedSession = null; else if (infoView.settingsOpen) infoView.settingsOpen = false; else if (infoView.aboutOpen) infoView.aboutOpen = false; else root.close() }
+        Keys.onEscapePressed: { if (infoView.workOpen) infoView.workOpen = false; else if (infoView.selectedPrompt) infoView.selectedPrompt = null; else if (infoView.liveInspectedSession) infoView.inspectedSession = null; else if (infoView.settingsOpen) infoView.settingsOpen = false; else if (infoView.aboutOpen) infoView.aboutOpen = false; else root.close() }
         Keys.onPressed: function(event) {
           if ((event.modifiers & Qt.MetaModifier) && event.key === Qt.Key_I) {
             if (event.modifiers & Qt.ShiftModifier) {
@@ -125,6 +125,7 @@ Scope {
           }
           // Plain keys only: Ctrl/Alt chords belong to other tools and must not toggle sections.
           if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier)) return
+          if (dashboardSettings.presenting || infoView.workOpen) return
           if (!dashboardSettings.dashboardVisible || infoView.settingsOpen || infoView.aboutOpen || infoView.liveInspectedSession || infoView.selectedPrompt) return
           if (event.key >= Qt.Key_0 && event.key <= Qt.Key_9) { var i = event.key === Qt.Key_0 ? 9 : event.key - Qt.Key_1; var def = dashboardSettings.definitions[i]; if (def) dashboardSettings.toggleSection(def.id); event.accepted = true; return }
           if (event.key === Qt.Key_J || event.key === Qt.Key_Down) { infoView.keyboardStep(1); event.accepted = true; return }

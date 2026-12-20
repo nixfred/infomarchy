@@ -30,7 +30,7 @@ const panel = block(view, view.indexOf(PANEL_START));
 const tag = block(view, view.indexOf("  component Tag: Rectangle {"));
 const plainText = view.match(/^ {2}component PlainText: .*\n/m)?.[0] || "";
 const viewProp = (name: string) => view.match(new RegExp(`^ {2}readonly property \\w+ ${name}: .*\\n`, "m"))?.[0] || "";
-const viewProps = ["pad", "gap", "radius", "mono"].map(viewProp).join("");
+const viewProps = ["density", "pad", "gap", "radius", "mono"].map(viewProp).join("");
 
 test("the SETTINGS panel is extracted from InfoView, not copied", () => {
   expect(view.split(PANEL_START).length).toBe(2);
